@@ -17,6 +17,11 @@ DeviceMode = Literal["auto", "cuda", "cpu"]
 CopyFormat = Literal["none", "raw", "inline", "block", "equation"]
 OcrMode = Literal["local", "online"]
 
+_VALID_DEVICE_MODES = {"auto", "cuda", "cpu"}
+_VALID_COPY_FORMATS = {"none", "raw", "inline", "block", "equation"}
+_VALID_OCR_MODES = {"local", "online"}
+_CACHED_DATA_DIR: Path | None = None
+
 
 def get_app_root_dir() -> Path:
     """返回应用根目录：打包后为 exe 所在目录，开发模式为项目根目录。"""
@@ -41,14 +46,18 @@ def get_resource_roots() -> list[Path]:
 
 
 def get_default_data_dir() -> Path:
-    """返回应用本地数据目录，优先存放在应用根目录下的 data/ 目录中。"""
+    """返回应用本地数据目录（进程内首次探测后缓存，避免运行期间目录漂移）。"""
+    global _CACHED_DATA_DIR
+    if _CACHED_DATA_DIR is not None:
+        return _CACHED_DATA_DIR
+
     base = get_app_root_dir() / "data"
     try:
         base.mkdir(parents=True, exist_ok=True)
-        # 检查目录可写性，若用户解压到只读目录则自动回退到 LOCALAPPDATA
-        probe = base / ".write_test"
+        probe = base / f".write_test_{os.getpid()}"
         probe.write_bytes(b"ok")
         probe.unlink(missing_ok=True)
+        _CACHED_DATA_DIR = base
         return base
     except OSError:
         local_app_data = os.environ.get("LOCALAPPDATA")
@@ -58,6 +67,7 @@ def get_default_data_dir() -> Path:
             else Path.home() / ".formula_ocr"
         )
         fallback.mkdir(parents=True, exist_ok=True)
+        _CACHED_DATA_DIR = fallback
         return fallback
 
 
@@ -116,6 +126,62 @@ class AppConfig:
     skipped_version: str = ""
 
     @classmethod
+    def _sanitize_raw(cls, raw: object) -> "AppConfig":
+        defaults = cls()
+        if not isinstance(raw, dict):
+            return defaults
+
+        def _str(key: str, default: str) -> str:
+            val = raw.get(key, default)
+            return val if isinstance(val, str) else default
+
+        def _bool(key: str, default: bool) -> bool:
+            val = raw.get(key, default)
+            return val if isinstance(val, bool) else default
+
+        def _int(key: str, default: int, min_val: int = 5, max_val: int = 300) -> int:
+            val = raw.get(key, default)
+            if isinstance(val, bool):
+                return default
+            try:
+                num = int(val)
+            except (TypeError, ValueError):
+                return default
+            return max(min_val, min(max_val, num))
+
+        device_mode = _str("device_mode", defaults.device_mode)
+        if device_mode not in _VALID_DEVICE_MODES:
+            device_mode = defaults.device_mode
+
+        auto_copy = _str("auto_copy_format", defaults.auto_copy_format)
+        if auto_copy not in _VALID_COPY_FORMATS:
+            auto_copy = defaults.auto_copy_format
+
+        ocr_mode = _str("ocr_mode", defaults.ocr_mode)
+        if ocr_mode not in _VALID_OCR_MODES:
+            ocr_mode = defaults.ocr_mode
+
+        hotkey = _str("hotkey", defaults.hotkey).strip() or defaults.hotkey
+
+        return cls(
+            hotkey=hotkey,
+            device_mode=device_mode,  # type: ignore[arg-type]
+            auto_copy_format=auto_copy,  # type: ignore[arg-type]
+            minimize_to_tray=_bool("minimize_to_tray", defaults.minimize_to_tray),
+            hf_endpoint=_str("hf_endpoint", defaults.hf_endpoint).strip(),
+            model_dir=_str("model_dir", defaults.model_dir).strip(),
+            ocr_mode=ocr_mode,  # type: ignore[arg-type]
+            strip_bold=_bool("strip_bold", defaults.strip_bold),
+            online_base_url=_str("online_base_url", defaults.online_base_url).strip(),
+            online_api_key=_str("online_api_key", defaults.online_api_key).strip(),
+            online_model=_str("online_model", defaults.online_model).strip(),
+            online_timeout=_int("online_timeout", defaults.online_timeout),
+            auto_check_update=_bool("auto_check_update", defaults.auto_check_update),
+            github_mirror=_str("github_mirror", defaults.github_mirror).strip(),
+            skipped_version=_str("skipped_version", defaults.skipped_version).strip(),
+        )
+
+    @classmethod
     def load(cls, data_dir: Path | None = None) -> "AppConfig":
         root = data_dir or get_default_data_dir()
         cfg_path = root / "config.json"
@@ -127,17 +193,26 @@ class AppConfig:
             raw = json.loads(cfg_path.read_text(encoding="utf-8"))
         except Exception:
             return cls()
-        valid_fields = {k: v for k, v in raw.items() if k in cls.__dataclass_fields__}
-        return cls(**valid_fields)
+        return cls._sanitize_raw(raw)
 
     def save(self, data_dir: Path | None = None) -> Path:
         root = data_dir or get_default_data_dir()
         root.mkdir(parents=True, exist_ok=True)
         cfg_path = root / "config.json"
-        cfg_path.write_text(
-            json.dumps(asdict(self), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        tmp_path = root / f"config.{uuid.uuid4().hex[:8]}.tmp"
+        payload = json.dumps(asdict(self), ensure_ascii=False, indent=2)
+        try:
+            with tmp_path.open("w", encoding="utf-8") as fp:
+                fp.write(payload)
+                fp.flush()
+                os.fsync(fp.fileno())
+            os.replace(tmp_path, cfg_path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return cfg_path
 
 
@@ -183,6 +258,37 @@ class HistoryStore:
             )
             conn.commit()
 
+    def resolve_image_path(self, stored_path: str) -> Path | None:
+        """解析历史截图路径（新记录存文件名，同时兼容旧版绝对路径）。"""
+        raw = (stored_path or "").strip()
+        if not raw:
+            return None
+        p = Path(raw)
+        if not p.is_absolute():
+            candidate = self.images_dir / p
+            if candidate.exists():
+                return candidate
+        if p.exists():
+            return p
+        fallback = self.images_dir / p.name
+        if fallback.exists():
+            return fallback
+        return None
+
+    def _safe_delete_image(self, stored_path: str) -> None:
+        raw = (stored_path or "").strip()
+        if not raw:
+            return
+        images_root = self.images_dir.resolve()
+        p = Path(raw)
+        candidate = p if p.is_absolute() else (self.images_dir / p)
+        try:
+            resolved = candidate.resolve()
+            if resolved.is_relative_to(images_root) and resolved.is_file():
+                resolved.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def add_record(
         self,
         latex: str,
@@ -196,16 +302,24 @@ class HistoryStore:
         image_path.write_bytes(image_png_bytes)
 
         cleaned = normalize_latex(latex)
-        with self._connect() as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO history (created_at, latex, image_path, device, elapsed_ms)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (created_at, cleaned, str(image_path), device, int(elapsed_ms)),
-            )
-            conn.commit()
-            record_id = int(cur.lastrowid)
+        try:
+            with self._connect() as conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO history (created_at, latex, image_path, device, elapsed_ms)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (created_at, cleaned, filename, device, int(elapsed_ms)),
+                )
+                conn.commit()
+                record_id = int(cur.lastrowid)
+        except Exception:
+            # 写库失败时回收刚写入的截图，避免遗留孤立文件
+            try:
+                image_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
         return HistoryRecord(
             id=record_id,
@@ -240,7 +354,14 @@ class HistoryStore:
                     """,
                     (limit,),
                 ).fetchall()
-        return [HistoryRecord(**dict(row)) for row in rows]
+        records: list[HistoryRecord] = []
+        for row in rows:
+            item = dict(row)
+            resolved = self.resolve_image_path(str(item.get("image_path") or ""))
+            if resolved is not None:
+                item["image_path"] = str(resolved)
+            records.append(HistoryRecord(**item))
+        return records
 
     def update_latex(self, record_id: int, latex: str) -> None:
         cleaned = normalize_latex(latex)
@@ -260,10 +381,7 @@ class HistoryStore:
             conn.execute("DELETE FROM history WHERE id = ?", (record_id,))
             conn.commit()
         if row and row["image_path"]:
-            try:
-                Path(row["image_path"]).unlink(missing_ok=True)
-            except OSError:
-                pass
+            self._safe_delete_image(str(row["image_path"]))
 
     def clear(self) -> None:
         with self._connect() as conn:
@@ -272,7 +390,4 @@ class HistoryStore:
             conn.commit()
         for row in rows:
             if row["image_path"]:
-                try:
-                    Path(row["image_path"]).unlink(missing_ok=True)
-                except OSError:
-                    pass
+                self._safe_delete_image(str(row["image_path"]))

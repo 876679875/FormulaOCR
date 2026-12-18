@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.2.0)"
+        description: "Release tag (e.g. v1.3.0)"
         required: true
       notes:
         description: "Release notes"
@@ -17,82 +17,140 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-publish
+  cancel-in-progress: false
+
 jobs:
   build-windows-installer:
     runs-on: windows-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout target tag or ref
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag || github.ref }}
           fetch-depth: 0
+
+      - name: Verify Inno Setup is available
+        shell: pwsh
+        run: |
+          $iscc = Get-Command ISCC -ErrorAction SilentlyContinue
+          $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not $iscc -and -not (Test-Path $defaultPath)) {
+            Write-Error "Inno Setup 6 (ISCC.exe) not found on runner."
+            exit 1
+          }
+          Write-Host "Inno Setup verified."
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install dependencies and PyInstaller
+      - name: Install locked build dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]" pyinstaller
+          python -m pip install -r requirements-build.txt
+          python -m pip install --no-deps -e .
 
       - name: Run unit tests
         run: pytest -v
 
-      - name: Determine release version
+      - name: Prepare release metadata safely
         id: meta
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_NOTES: ${{ github.event.inputs.notes }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $tag = "${{ github.event.inputs.tag }}"
-            $notes = "${{ github.event.inputs.notes }}"
+          if ($env:EVENT_NAME -eq "workflow_dispatch") {
+            $tag = $env:INPUT_TAG.Trim()
+            $notes = $env:INPUT_NOTES
           } else {
-            $tag = "${{ github.ref_name }}"
+            $tag = $env:REF_NAME.Trim()
             $notes = ""
           }
-          $ver = $tag.TrimStart("v", "V")
-          if (-not $notes) {
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+            Write-Error "Invalid release tag format: '$tag' (expected vX.Y.Z)"
+            exit 1
+          }
+          $ver = $tag.Substring(1)
+          if ([string]::IsNullOrWhiteSpace($notes)) {
             $notes = "FormulaOCR $tag Windows 安装包正式发布。"
           }
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "notes=$notes" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          New-Item -ItemType Directory -Force -Path release_out | Out-Null
+          Set-Content -Path release_out/release_notes.txt -Value $notes -Encoding UTF8
+
+          $runtimeRev = python -c "import formula_ocr; print(formula_ocr.RUNTIME_REVISION)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "runtime_revision=$($runtimeRev.Trim())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Build Setup.exe and Update.exe with Inno Setup
         shell: pwsh
+        env:
+          REL_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           python scripts/build_release.py `
-            --version "${{ steps.meta.outputs.version }}" `
-            --notes "${{ steps.meta.outputs.notes }}" `
-            --download-model `
-            --update-manifest
+            --version "$env:REL_VERSION" `
+            --notes-file "release_out/release_notes.txt" `
+            --download-model
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Compose release body
+        shell: pwsh
+        env:
+          REL_VERSION: ${{ steps.meta.outputs.version }}
+          REL_REV: ${{ steps.meta.outputs.runtime_revision }}
+        run: |
+          $notes = (Get-Content -Path release_out/release_notes.txt -Raw -Encoding UTF8).Trim()
+          $lines = @(
+            $notes,
+            "",
+            "### 安装说明",
+            ("- **首次安装**：下载并运行 ``FormulaOCR-v" + $env:REL_VERSION + "-Setup.exe``（内置离线模型，开箱即用）。"),
+            ("- **已安装旧版**：在软件内点击「检查更新」自动升级，或直接运行 ``FormulaOCR-v" + $env:REL_VERSION + "-Update.exe``（仅覆盖程序本体，保留本地配置与历史记录）。"),
+            "",
+            ("<!-- runtime_revision:" + $env:REL_REV + " -->")
+          )
+          Set-Content -Path release_out/release_body.md -Value ($lines -join "`n") -Encoding UTF8
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: FormulaOCR ${{ steps.meta.outputs.tag }}
-          body: |
-            ${{ steps.meta.outputs.notes }}
-
-            ### 安装说明
-            - **首次安装**：下载并运行 `FormulaOCR-v${{ steps.meta.outputs.version }}-Setup.exe`（内置离线模型，开箱即用）。
-            - **已安装旧版**：在软件内点击「检查更新」自动升级，或直接运行 `FormulaOCR-v${{ steps.meta.outputs.version }}-Update.exe`（仅覆盖程序本体，保留本地配置与历史记录）。
+          body_path: release_out/release_body.md
           files: |
             release_out/FormulaOCR-v${{ steps.meta.outputs.version }}-Setup.exe
             release_out/FormulaOCR-v${{ steps.meta.outputs.version }}-Update.exe
             release_out/SHA256SUMS.txt
+            release_out/latest.json
 
-      - name: Sync latest.json to main branch
+      - name: Sync latest.json to main branch safely
         shell: pwsh
+        env:
+          REL_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
           git fetch origin main
-          git checkout main
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          git checkout -B main origin/main
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           Copy-Item -Force release_out/latest.json latest.json
-          if (git status --porcelain latest.json) {
+          $changed = git status --porcelain latest.json
+          if ($changed) {
             git add latest.json
-            git commit -m "chore: update latest.json for ${{ steps.meta.outputs.tag }} [skip ci]"
+            git commit -m "chore: update latest.json for $env:REL_TAG [skip ci]"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             git push origin main
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

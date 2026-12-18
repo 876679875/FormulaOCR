@@ -13,6 +13,7 @@ from formula_ocr.hotkey import MOD_ALT, MOD_CONTROL, MOD_SHIFT, parse_hotkey
 from formula_ocr.ocr_engine import (
     FormulaOCREngine,
     HardwareStatus,
+    is_model_dir_complete,
     post_process_latex,
     preprocess_formula_image,
     strip_bold_latex,
@@ -33,10 +34,14 @@ from formula_ocr.updater import (
     compute_sha256,
     download_update_asset,
     is_newer_version,
+    is_trusted_release_url,
+    is_valid_sha256,
+    is_valid_version,
     parse_github_release,
     parse_manifest,
     parse_sha256_sums,
     parse_version,
+    select_best_asset,
 )
 
 
@@ -402,10 +407,14 @@ def test_updater_github_release_fallback_and_download(monkeypatch, tmp_path: Pat
         exe_path=Path(r"C:\Users\Test User\FormulaOCR\FormulaOCR.exe"),
         pid=12345,
         log_path=tmp_path / "updater.log",
+        inno_log_path=tmp_path / "inno.log",
     )
     assert "/SILENT" in script
+    assert "/RESTARTEXITCODE=3010" in script
     assert "/DIR=" in script
     assert "$oldPid = 12345" in script
+    assert "if (-not $exited)" in script
+    assert "if ($code -eq 0)" in script
 
     # 模拟 check_for_updates 优先命中 jsDelivr manifest
     class FakeJsonResp:
@@ -430,6 +439,187 @@ def test_updater_github_release_fallback_and_download(monkeypatch, tmp_path: Pat
     assert chk.has_update is True
     assert chk.latest is not None
     assert chk.latest.source == "jsdelivr"
+
+
+def test_codex_security_and_compatibility_regressions(monkeypatch, tmp_path: Path) -> None:
+    # P0-01: 缺失或非法 SHA-256 必须被拒绝
+    assert is_valid_sha256("a" * 64) is True
+    assert is_valid_sha256("") is False
+    assert is_valid_sha256("xyz") is False
+
+    bad_manifest = {
+        "version": "1.3.1",
+        "tag": "v1.3.1",
+        "runtime_revision": 2,
+        "installer": {
+            "name": "FormulaOCR-v1.3.1-Setup.exe",
+            "url": "https://github.com/876679875/formula_ocr/releases/download/v1.3.1/FormulaOCR-v1.3.1-Setup.exe",
+            "sha256": "",
+            "size": 100,
+        },
+    }
+    assert parse_manifest(bad_manifest, current_runtime_revision=2) is None
+
+    # P0-01: check_for_updates 拉取元数据绝不经过第三方公共代理
+    requested_urls: list[str] = []
+
+    def fail_get(url: str, **kwargs):
+        requested_urls.append(url)
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr("requests.get", fail_get)
+    with pytest.raises(RuntimeError):
+        check_for_updates(current_version="1.3.0", github_mirror="https://evil-mirror.example/")
+    assert all("evil-mirror.example" not in u and "gh-proxy" not in u and "ghfast" not in u for u in requested_urls)
+
+    # P0-02: 非法版本、路径穿越文件名与非本仓库 URL 必须被拒绝
+    assert is_valid_version("1.3.0") is True
+    assert is_valid_version("../1.3.0") is False
+    assert is_trusted_release_url("https://github.com/876679875/formula_ocr/releases/tag/v1.3.0") is True
+    assert is_trusted_release_url("file:///C:/Windows/System32/calc.exe") is False
+    assert is_trusted_release_url("https://evil.example/releases/tag/v1.3.0") is False
+
+    traversal_manifest = {
+        "version": "1.3.1",
+        "tag": "v1.3.1",
+        "runtime_revision": 2,
+        "installer": {
+            "name": "../../evil.exe",
+            "url": "https://github.com/876679875/formula_ocr/releases/download/v1.3.1/FormulaOCR-v1.3.1-Setup.exe",
+            "sha256": "a" * 64,
+            "size": 100,
+        },
+    }
+    assert parse_manifest(traversal_manifest, current_runtime_revision=2) is None
+
+    # P1-01: runtime_revision 不一致且仅有 patch 时必须返回 None，不得误选 patch
+    patch_only = UpdateAsset(
+        name="FormulaOCR-v1.3.1-Update.exe",
+        url="https://github.com/876679875/formula_ocr/releases/download/v1.3.1/FormulaOCR-v1.3.1-Update.exe",
+        sha256="b" * 64,
+        size=1024,
+        kind="patch",
+    )
+    assert select_best_asset(None, patch_only, remote_runtime_revision=1, current_runtime_revision=2) is None
+
+    # P1-01: GitHub Release 正文缺失 runtime_revision 标记时必须回退完整安装包
+    no_rev_release = {
+        "tag_name": "v1.3.1",
+        "body": "普通更新说明（无 revision 标记）",
+        "html_url": "https://github.com/876679875/formula_ocr/releases/tag/v1.3.1",
+        "assets": [
+            {
+                "name": "FormulaOCR-v1.3.1-Setup.exe",
+                "browser_download_url": "https://github.com/876679875/formula_ocr/releases/download/v1.3.1/FormulaOCR-v1.3.1-Setup.exe",
+                "size": 250_000_000,
+            },
+            {
+                "name": "FormulaOCR-v1.3.1-Update.exe",
+                "browser_download_url": "https://github.com/876679875/formula_ocr/releases/download/v1.3.1/FormulaOCR-v1.3.1-Update.exe",
+                "size": 8_000_000,
+            },
+        ],
+    }
+    info_no_rev = parse_github_release(
+        no_rev_release,
+        sha256_map={
+            "FormulaOCR-v1.3.1-Setup.exe": "1" * 64,
+            "FormulaOCR-v1.3.1-Update.exe": "2" * 64,
+        },
+        current_runtime_revision=2,
+    )
+    assert info_no_rev is not None
+    assert info_no_rev.selected_asset.kind == "installer"
+
+    # P1-05: 预置取消标志时即便缓存命中也不得返回安装包
+    import threading
+
+    cached_bytes = b"MZ" + b"cached-payload" * 10
+    cached_sha = compute_sha256_bytes(cached_bytes)
+    cached_dir = tmp_path / "1.3.1"
+    cached_dir.mkdir(parents=True, exist_ok=True)
+    (cached_dir / "FormulaOCR-v1.3.1-Update.exe").write_bytes(cached_bytes)
+    ev = threading.Event()
+    ev.set()
+    with pytest.raises(RuntimeError, match="已取消下载"):
+        download_update_asset(
+            UpdateAsset(
+                name="FormulaOCR-v1.3.1-Update.exe",
+                url="https://github.com/876679875/formula_ocr/releases/download/v1.3.1/FormulaOCR-v1.3.1-Update.exe",
+                sha256=cached_sha,
+                size=len(cached_bytes),
+                kind="patch",
+            ),
+            version="1.3.1",
+            dest_dir=tmp_path,
+            cancel_event=ev,
+        )
+
+
+def test_codex_stability_and_latex_regressions(monkeypatch, tmp_path: Path) -> None:
+    # P2-09: LaTeX 词法与分组边界保护
+    assert post_process_latex(r"\mathbf{\alpha}x", strip_bold=True) == r"\alpha x"
+    assert post_process_latex(r"\sin\mathrm{x}", strip_bold=True) == r"\sin x"
+    assert post_process_latex(r"\int\mathrm{t}", strip_bold=True) == r"\int t"
+    assert post_process_latex(r"x^\mathbf{ab}", strip_bold=True) == r"x^{ab}"
+
+    # P2-08: 在线 OCR content=null 必须抛出异常以触发回退，不得返回 'None'
+    class NullResp:
+        status_code = 200
+        text = ""
+        reason = "OK"
+
+        def json(self):
+            return {"choices": [{"message": {"content": None}}]}
+
+    monkeypatch.setattr("requests.post", lambda *a, **kw: NullResp())
+    client = OnlineFormulaOCR(
+        base_url="https://example.com/v1",
+        api_key="test-key",
+        model="qwen-vl-max-latest",
+    )
+    img = Image.new("RGB", (64, 32), color=(255, 255, 255))
+    with pytest.raises(RuntimeError, match="未返回有效公式文本"):
+        client.recognize(img, strip_bold=True)
+
+    # P2-04: 配置文件为非法 JSON 数组或字段类型错误时不得崩溃
+    (tmp_path / "config.json").write_text("[1, 2, 3]", encoding="utf-8")
+    assert AppConfig.load(tmp_path).hotkey == "Ctrl+Alt+Q"
+
+    (tmp_path / "config.json").write_text(
+        '{"model_dir": null, "online_timeout": "invalid", "auto_copy_format": "bogus"}',
+        encoding="utf-8",
+    )
+    sanitized = AppConfig.load(tmp_path)
+    assert sanitized.model_dir == ""
+    assert sanitized.online_timeout == 25
+    assert sanitized.auto_copy_format == "equation"
+
+    # P2-03: 模型完整性校验必须覆盖 tokenizer.json
+    model_dir = tmp_path / "mfr"
+    model_dir.mkdir()
+    (model_dir / "encoder_model.onnx").write_bytes(b"enc")
+    (model_dir / "decoder_model.onnx").write_bytes(b"dec")
+    assert is_model_dir_complete(model_dir) is False
+    (model_dir / "tokenizer.json").write_bytes(b"{}")
+    assert is_model_dir_complete(model_dir) is True
+
+    # P1-10: 推理锁被占用期间 configure() 不得阻塞
+    engine = FormulaOCREngine(device_mode="cpu")
+    with engine._infer_lock:
+        changed = engine.configure(model_dir=str(model_dir))
+    assert changed is True
+
+    # P2-06: SQLite 写库失败时回收刚写入的截图
+    store = HistoryStore(tmp_path / "hist")
+
+    def broken_connect():
+        raise OSError("disk full")
+
+    store._connect = broken_connect  # type: ignore[method-assign]
+    with pytest.raises(OSError):
+        store.add_record("E=mc^2", b"\x89PNG\r\n\x1a\nfake", "cpu", 10)
+    assert list(store.images_dir.glob("*.png")) == []
 
 
 def compute_sha256_bytes(data: bytes) -> str:

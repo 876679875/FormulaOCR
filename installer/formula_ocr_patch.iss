@@ -1,8 +1,8 @@
 ; FormulaOCR 轻量增量更新安装包脚本（Inno Setup 6）
-; 仅更新 FormulaOCR.exe（约 7~8 MB），保留 _internal、models 与 data 目录。
+; 仅更新 FormulaOCR.exe（约 7~8 MB），安装前强制校验目标目录已存在有效的完整安装。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.0"
+  #define MyAppVersion "1.3.0"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "..\dist\FormulaOCR"
@@ -28,7 +28,6 @@ DisableFinishedPage=yes
 CreateUninstallRegKey=no
 Uninstallable=no
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=commandline
 OutputDir={#OutputDir}
 OutputBaseFilename=FormulaOCR-v{#MyAppVersion}-Update
 SetupIconFile=..\assets\app.ico
@@ -48,3 +47,21 @@ Source: "{#SourceDistDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversi
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ExeFile: String;
+  InternalDir: String;
+begin
+  Result := '';
+  ExeFile := ExpandConstant('{app}\{#MyAppExeName}');
+  InternalDir := ExpandConstant('{app}\_internal');
+  if (not FileExists(ExeFile)) or (not DirExists(InternalDir)) then
+  begin
+    Result :=
+      'Target directory does not contain an existing FormulaOCR installation:' + #13#10 +
+      ExpandConstant('{app}') + #13#10#13#10 +
+      'Please download and run the full FormulaOCR-v{#MyAppVersion}-Setup.exe installer instead.';
+  end;
+end;

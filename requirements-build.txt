@@ -1,0 +1,14 @@
+# 锁定 CI 与本地发版的核心构建依赖版本，确保同一 RUNTIME_REVISION 下增量更新包兼容
+PySide6==6.12.1
+PySide6-Addons==6.12.1
+PySide6-Essentials==6.12.1
+shiboken6==6.12.1
+onnxruntime==1.32.0
+tokenizers==0.23.3
+huggingface-hub==2.6.0
+requests==2.34.2
+Pillow==13.0.0
+numpy==2.4.6
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
+pytest==9.2.0

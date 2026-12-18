@@ -23,6 +23,40 @@ from .storage import get_default_data_dir
 from .ui_main import MainWindow
 
 _SERVER_NAME = "FormulaOCR_SingleInstance_v1"
+_WIN_MUTEX_NAME = "Local\\FormulaOCR_SingleInstance_Mutex_v1"
+_ERROR_ALREADY_EXISTS = 183
+
+
+class _SingleInstanceLock:
+    """Windows 下使用命名互斥量原子抢占单实例资格，避免并发启动多开。"""
+
+    def __init__(self, name: str = _WIN_MUTEX_NAME) -> None:
+        self._name = name
+        self._handle: int | None = None
+
+    def acquire(self) -> bool:
+        if sys.platform != "win32":
+            return True
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        handle = kernel32.CreateMutexW(None, False, self._name)
+        if not handle:
+            return True
+        err = ctypes.get_last_error()
+        if err == _ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(handle)
+            return False
+        self._handle = int(handle)
+        return True
+
+    def release(self) -> None:
+        if self._handle is not None and sys.platform == "win32":
+            try:
+                ctypes.windll.kernel32.CloseHandle(self._handle)
+            except Exception:
+                pass
+            self._handle = None
 
 
 def _log_and_alert_crash(exc_text: str) -> None:
@@ -50,15 +84,18 @@ def _log_and_alert_crash(exc_text: str) -> None:
 
 
 def _notify_existing_instance() -> bool:
-    """若已有运行中的实例，唤醒它并返回 True。"""
+    """尝试唤醒已有运行中的实例并等待其回复 OK 确认。"""
     socket = QLocalSocket()
     socket.connectToServer(_SERVER_NAME)
-    if socket.waitForConnected(250):
+    if socket.waitForConnected(300):
         socket.write(b"SHOW")
         socket.flush()
         socket.waitForBytesWritten(250)
+        acked = False
+        if socket.waitForReadyRead(350):
+            acked = bytes(socket.readAll()).strip() == b"OK"
         socket.disconnectFromServer()
-        return True
+        return acked
     return False
 
 
@@ -96,27 +133,49 @@ def main() -> int:
         app.setApplicationName("FormulaOCR")
         app.setQuitOnLastWindowClosed(False)
 
-        if _notify_existing_instance():
+        instance_lock = _SingleInstanceLock()
+        if not instance_lock.acquire():
+            _notify_existing_instance()
             return 0
 
-        # 清理异常退出残留的同名管道
+        # 非 Windows 兜底：若互斥量不可用则退回 IPC 探测
+        if sys.platform != "win32" and _notify_existing_instance():
+            return 0
+
         QLocalServer.removeServer(_SERVER_NAME)
         server = QLocalServer(app)
         server.listen(_SERVER_NAME)
 
         window = MainWindow(app)
 
+        def _release_ipc() -> None:
+            try:
+                server.close()
+            except Exception:
+                pass
+            instance_lock.release()
+
+        window.set_before_quit_hook(_release_ipc)
+
         def _on_new_connection() -> None:
             conn = server.nextPendingConnection()
-            if conn is not None:
-                conn.readAll()
-                conn.close()
-                conn.deleteLater()
-            window.show_and_raise()
+            if conn is None:
+                return
+            conn.readAll()
+            if not window.is_shutting_down:
+                conn.write(b"OK")
+                conn.flush()
+                conn.waitForBytesWritten(150)
+                window.show_and_raise()
+            conn.close()
+            conn.deleteLater()
 
         server.newConnection.connect(_on_new_connection)
         window.show()
-        return app.exec()
+        try:
+            return app.exec()
+        finally:
+            _release_ipc()
     except Exception:
         _log_and_alert_crash(traceback.format_exc())
         return 1

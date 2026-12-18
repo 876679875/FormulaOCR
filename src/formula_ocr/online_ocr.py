@@ -150,10 +150,13 @@ class OnlineFormulaOCR:
         model: str = "",
         timeout: int = 25,
     ) -> None:
-        self.base_url = base_url.strip().rstrip("/")
-        self.api_key = api_key.strip()
-        self.model = model.strip()
-        self.timeout = max(5, int(timeout))
+        self.base_url = str(base_url or "").strip().rstrip("/")
+        self.api_key = str(api_key or "").strip()
+        self.model = str(model or "").strip()
+        try:
+            self.timeout = max(5, int(timeout))
+        except (TypeError, ValueError):
+            self.timeout = 25
 
     @property
     def is_configured(self) -> bool:
@@ -249,16 +252,29 @@ class OnlineFormulaOCR:
         if not choices:
             raise RuntimeError("在线接口未返回有效 choices")
 
-        msg_content = choices[0].get("message", {}).get("content", "")
-        if isinstance(msg_content, list):
+        first_choice = choices[0] if isinstance(choices[0], dict) else {}
+        message = first_choice.get("message")
+        if not isinstance(message, dict):
+            raise RuntimeError("在线接口返回缺少有效的 message 对象")
+
+        msg_content = message.get("content")
+        if msg_content is None:
+            refusal = str(message.get("refusal") or "").strip()
+            detail = f"（{refusal}）" if refusal else ""
+            raise RuntimeError(f"在线模型未返回有效公式文本{detail}")
+        if isinstance(msg_content, str):
+            raw_text = msg_content.strip()
+        elif isinstance(msg_content, list):
             parts = [
-                str(item.get("text", ""))
+                item["text"]
                 for item in msg_content
-                if isinstance(item, dict) and item.get("type") == "text"
+                if isinstance(item, dict)
+                and item.get("type") == "text"
+                and isinstance(item.get("text"), str)
             ]
             raw_text = "\n".join(parts).strip()
         else:
-            raw_text = str(msg_content).strip()
+            raise RuntimeError(f"在线模型返回了不支持的内容类型：{type(msg_content).__name__}")
 
         raw_text = _strip_code_fences(raw_text)
         cleaned = post_process_latex(raw_text, strip_bold=strip_bold)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import threading
 from pathlib import Path
+from typing import Callable
 
 from PIL import Image
 from PySide6.QtCore import QBuffer, QIODevice, QSize, Qt, QThread, QTimer, QUrl, Signal
@@ -71,8 +72,23 @@ from .updater import (
     can_auto_install,
     check_for_updates,
     download_update_asset,
+    is_trusted_release_url,
     launch_installer_after_exit,
 )
+
+# 保持正在收尾的后台 QThread 强引用直至 finished，防止弹窗关闭后销毁运行中线程触发 Qt 崩溃
+_RETAINED_THREADS: set[QThread] = set()
+
+
+def _retain_thread_until_finished(worker: QThread | None) -> None:
+    if worker is None or not worker.isRunning():
+        return
+    _RETAINED_THREADS.add(worker)
+
+    def _release() -> None:
+        _RETAINED_THREADS.discard(worker)
+
+    worker.finished.connect(_release)
 
 
 def create_app_icon() -> QIcon:
@@ -161,23 +177,27 @@ class _ModelLoadWorker(QThread):
 
 class _RecognizeWorker(QThread):
     progress = Signal(str)
-    finished_ok = Signal(object, bytes, str)
-    failed = Signal(str)
+    finished_ok = Signal(int, object, object, bytes, object, str)
+    failed = Signal(int, str)
 
     def __init__(
         self,
+        job_id: int,
         engine: FormulaOCREngine,
         image: Image.Image,
         png_bytes: bytes,
+        display_pixmap: QPixmap,
         *,
         ocr_mode: OcrMode = "local",
         strip_bold: bool = True,
         online_client: OnlineFormulaOCR | None = None,
     ) -> None:
         super().__init__()
+        self._job_id = job_id
         self._engine = engine
         self._image = image
         self._png_bytes = png_bytes
+        self._display_pixmap = display_pixmap
         self._ocr_mode = ocr_mode
         self._strip_bold = strip_bold
         self._online_client = online_client
@@ -192,7 +212,14 @@ class _RecognizeWorker(QThread):
                         progress_cb=self.progress.emit,
                         strip_bold=self._strip_bold,
                     )
-                    self.finished_ok.emit(res, self._png_bytes, "")
+                    self.finished_ok.emit(
+                        self._job_id,
+                        res,
+                        self._image,
+                        self._png_bytes,
+                        self._display_pixmap,
+                        "",
+                    )
                     return
                 except Exception as exc:
                     fallback_note = f"在线识别失败（{exc}），已自动回退本地离线模型"
@@ -206,9 +233,16 @@ class _RecognizeWorker(QThread):
                 progress_cb=self.progress.emit,
                 strip_bold=self._strip_bold,
             )
-            self.finished_ok.emit(res, self._png_bytes, fallback_note)
+            self.finished_ok.emit(
+                self._job_id,
+                res,
+                self._image,
+                self._png_bytes,
+                self._display_pixmap,
+                fallback_note,
+            )
         except Exception as exc:
-            self.failed.emit(str(exc))
+            self.failed.emit(self._job_id, str(exc))
 
 
 class ImageDropLabel(QLabel):
@@ -361,6 +395,7 @@ class UpdateDialog(QDialog):
         self._info = info
         self._github_mirror = github_mirror
         self._dl_worker: _UpdateDownloadWorker | None = None
+        self._cancelled = False
 
         self.setWindowTitle(f"发现新版本 v{info.version}")
         self.setMinimumWidth(480)
@@ -410,9 +445,7 @@ class UpdateDialog(QDialog):
         btn_row.addWidget(self.skip_btn)
 
         self.open_page_btn = QPushButton("打开 Release 页", self)
-        self.open_page_btn.clicked.connect(
-            lambda: QDesktopServices.openUrl(QUrl(self._info.release_url))
-        )
+        self.open_page_btn.clicked.connect(self._on_open_release_page)
         btn_row.addWidget(self.open_page_btn)
 
         btn_row.addStretch(1)
@@ -428,6 +461,24 @@ class UpdateDialog(QDialog):
 
         layout.addLayout(btn_row)
 
+    def _on_open_release_page(self) -> None:
+        if is_trusted_release_url(self._info.release_url):
+            QDesktopServices.openUrl(QUrl(self._info.release_url))
+
+    def _cancel_active_download(self) -> None:
+        self._cancelled = True
+        worker = self._dl_worker
+        if worker is not None:
+            worker.cancel()
+            try:
+                worker.progress.disconnect()
+                worker.finished_ok.disconnect()
+                worker.failed.disconnect()
+            except Exception:
+                pass
+            _retain_thread_until_finished(worker)
+            self._dl_worker = None
+
     def _on_skip(self) -> None:
         self.skip_requested.emit(self._info.version)
         self.reject()
@@ -439,6 +490,7 @@ class UpdateDialog(QDialog):
             self.status_label.setText("正在取消下载...")
             return
 
+        self._cancelled = False
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, 0)
         self.status_label.setVisible(True)
@@ -448,13 +500,28 @@ class UpdateDialog(QDialog):
         self.skip_btn.setEnabled(False)
         self.later_btn.setEnabled(False)
 
-        self._dl_worker = _UpdateDownloadWorker(self._info, self._github_mirror)
-        self._dl_worker.progress.connect(self._on_download_progress)
-        self._dl_worker.finished_ok.connect(self._on_download_done)
-        self._dl_worker.failed.connect(self._on_download_failed)
-        self._dl_worker.start()
+        worker = _UpdateDownloadWorker(self._info, self._github_mirror)
+        self._dl_worker = worker
+        worker.progress.connect(
+            lambda cur, tot, msg, w=worker: self._on_download_progress(w, cur, tot, msg)
+        )
+        worker.finished_ok.connect(
+            lambda p, w=worker: self._on_download_done(w, p)
+        )
+        worker.failed.connect(
+            lambda err, w=worker: self._on_download_failed(w, err)
+        )
+        worker.start()
 
-    def _on_download_progress(self, current: int, total: int, message: str) -> None:
+    def _on_download_progress(
+        self,
+        worker: _UpdateDownloadWorker,
+        current: int,
+        total: int,
+        message: str,
+    ) -> None:
+        if self._cancelled or worker is not self._dl_worker:
+            return
         if total > 0:
             self.progress_bar.setRange(0, 100)
             pct = max(0, min(100, int(current * 100 / total)))
@@ -466,7 +533,10 @@ class UpdateDialog(QDialog):
             self.progress_bar.setRange(0, 0)
             self.status_label.setText(f"{message} 已下载 {_format_size(current)}")
 
-    def _on_download_done(self, file_path_str: str) -> None:
+    def _on_download_done(self, worker: _UpdateDownloadWorker, file_path_str: str) -> None:
+        if self._cancelled or worker is not self._dl_worker or not self.isVisible():
+            return
+        self._dl_worker = None
         installer_path = Path(file_path_str)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)
@@ -475,7 +545,10 @@ class UpdateDialog(QDialog):
         if can_auto_install():
             try:
                 self.status_label.setText("校验通过，正在退出并启动静默安装...")
-                launch_installer_after_exit(installer_path)
+                launch_installer_after_exit(
+                    installer_path,
+                    expected_sha256=self._info.selected_asset.sha256,
+                )
                 self.accept()
                 self.install_ready.emit()
                 return
@@ -495,7 +568,10 @@ class UpdateDialog(QDialog):
             f"当前为源码开发模式，已将安装包下载并校验至：\n{installer_path}\n\n可手动双击运行安装。",
         )
 
-    def _on_download_failed(self, err: str) -> None:
+    def _on_download_failed(self, worker: _UpdateDownloadWorker, err: str) -> None:
+        if self._cancelled or worker is not self._dl_worker:
+            return
+        self._dl_worker = None
         self._reset_after_error(err)
 
     def _reset_after_error(self, err: str) -> None:
@@ -508,10 +584,13 @@ class UpdateDialog(QDialog):
         self.skip_btn.setEnabled(True)
         self.later_btn.setEnabled(True)
 
+    def reject(self) -> None:  # type: ignore[override]
+        # 统一拦截 Esc、点「稍后再说」与窗口关闭，防止取消后仍触发自动安装
+        self._cancel_active_download()
+        super().reject()
+
     def closeEvent(self, event) -> None:  # type: ignore[override]
-        if self._dl_worker is not None and self._dl_worker.isRunning():
-            self._dl_worker.cancel()
-            self._dl_worker.wait(1500)
+        self._cancel_active_download()
         super().closeEvent(event)
 
 
@@ -692,6 +771,14 @@ class SettingsDialog(QDialog):
             return
         self.accept()
 
+    def reject(self) -> None:  # type: ignore[override]
+        _retain_thread_until_finished(self._fetch_worker)
+        super().reject()
+
+    def accept(self) -> None:  # type: ignore[override]
+        _retain_thread_until_finished(self._fetch_worker)
+        super().accept()
+
     def build_config(self) -> AppConfig:
         model_text = self.online_model_combo.currentText().strip()
         if not model_text:
@@ -743,7 +830,12 @@ class MainWindow(QMainWindow):
         self._ocr_worker: _RecognizeWorker | None = None
         self._update_worker: _UpdateCheckWorker | None = None
         self._update_check_silent = True
+        self._update_dialog_open = False
+        self._ocr_job_seq = 0
+        self._active_ocr_job_id = 0
         self._force_quit = False
+        self._shutting_down = False
+        self._before_quit_hook: Callable[[], None] | None = None
         self._was_visible_before_capture = True
 
         self._icon = create_app_icon()
@@ -1108,10 +1200,31 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    @property
+    def is_shutting_down(self) -> bool:
+        return self._shutting_down
+
+    def set_before_quit_hook(self, hook: Callable[[], None]) -> None:
+        self._before_quit_hook = hook
+
     def quit_application(self) -> None:
+        if self._shutting_down:
+            return
+        self._shutting_down = True
         self._force_quit = True
+        self._preview_timer.stop()
         self._hotkey_mgr.cleanup()
         self._tray.hide()
+        if self._before_quit_hook is not None:
+            try:
+                self._before_quit_hook()
+            except Exception:
+                pass
+        # 收拢后台线程，避免销毁运行中 QThread 导致崩溃
+        for worker in (self._update_worker, self._ocr_worker, self._load_worker):
+            if worker is not None and worker.isRunning():
+                if not worker.wait(1500):
+                    _retain_thread_until_finished(worker)
         self.close()
         self._app.quit()
 
@@ -1119,6 +1232,11 @@ class MainWindow(QMainWindow):
         if not self._force_quit and self._config.minimize_to_tray and self._tray.isVisible():
             event.ignore()
             self.hide()
+            return
+        if not self._shutting_down:
+            # 未开启最小化到托盘时，关闭主窗口应完整退出应用而非残留托盘僵尸进程
+            event.accept()
+            self.quit_application()
             return
         self._hotkey_mgr.cleanup()
         super().closeEvent(event)
@@ -1271,9 +1389,15 @@ class MainWindow(QMainWindow):
         png_bytes: bytes,
         display_pixmap: QPixmap,
     ) -> None:
+        if self._shutting_down:
+            return
         if self._ocr_worker is not None and self._ocr_worker.isRunning():
             self.status_bar.showMessage("上一张公式仍在识别中，请稍候...", 3000)
             return
+
+        self._ocr_job_seq += 1
+        job_id = self._ocr_job_seq
+        self._active_ocr_job_id = job_id
 
         self._last_image = pil_img
         self._last_png_bytes = png_bytes
@@ -1287,32 +1411,52 @@ class MainWindow(QMainWindow):
         self.open_btn.setEnabled(False)
         self.retry_btn.setEnabled(False)
 
-        online_client = OnlineFormulaOCR(
-            base_url=self._config.online_base_url,
-            api_key=self._config.online_api_key,
-            model=self._config.online_model,
-            timeout=self._config.online_timeout,
-        )
-        self._ocr_worker = _RecognizeWorker(
-            self._engine,
-            pil_img,
-            png_bytes,
-            ocr_mode=self._config.ocr_mode,
-            strip_bold=self._config.strip_bold,
-            online_client=online_client,
-        )
-        self._ocr_worker.progress.connect(lambda m: self.status_bar.showMessage(m))
-        self._ocr_worker.finished_ok.connect(self._on_recognize_done)
-        self._ocr_worker.failed.connect(self._on_recognize_failed)
-        self._ocr_worker.start()
+        try:
+            online_client = OnlineFormulaOCR(
+                base_url=self._config.online_base_url,
+                api_key=self._config.online_api_key,
+                model=self._config.online_model,
+                timeout=self._config.online_timeout,
+            )
+            self._ocr_worker = _RecognizeWorker(
+                job_id,
+                self._engine,
+                pil_img,
+                png_bytes,
+                display_pixmap,
+                ocr_mode=self._config.ocr_mode,
+                strip_bold=self._config.strip_bold,
+                online_client=online_client,
+            )
+            self._ocr_worker.progress.connect(lambda m: self.status_bar.showMessage(m))
+            self._ocr_worker.finished_ok.connect(self._on_recognize_done)
+            self._ocr_worker.failed.connect(self._on_recognize_failed)
+            self._ocr_worker.start()
+        except Exception as exc:
+            self._on_recognize_failed(job_id, str(exc))
 
     def _on_recognize_done(
-        self, result: RecognizeResult, png_bytes: bytes, fallback_note: str
+        self,
+        job_id: int,
+        result: RecognizeResult,
+        pil_img: Image.Image,
+        png_bytes: bytes,
+        display_pixmap: QPixmap,
+        fallback_note: str,
     ) -> None:
+        if self._shutting_down or job_id != self._active_ocr_job_id:
+            return
+
+        # 统一恢复本次任务的原图上下文，避免识别期间浏览历史造成图文错位
+        self._last_image = pil_img
+        self._last_png_bytes = png_bytes
+        self._last_pixmap = display_pixmap
+        self.image_view.set_source_pixmap(display_pixmap)
+
         self.capture_btn.setEnabled(True)
         self.paste_btn.setEnabled(True)
         self.open_btn.setEnabled(True)
-        self.retry_btn.setEnabled(self._last_image is not None)
+        self.retry_btn.setEnabled(True)
         if result.device.startswith("online:"):
             self.hw_badge.setText(f"在线高精度 · {result.device.split(':', 1)[1]}")
         else:
@@ -1323,32 +1467,42 @@ class MainWindow(QMainWindow):
         self.latex_edit.blockSignals(False)
         self._update_preview_now()
 
-        record = self._store.add_record(
-            latex=result.latex,
-            image_png_bytes=png_bytes,
-            device=result.device,
-            elapsed_ms=result.elapsed_ms,
-        )
-        self._current_record_id = record.id
-        self.save_edit_btn.setEnabled(False)
-        self._reload_history(select_id=record.id)
-
-        inv_tip = " · 已自动反色" if result.inverted else ""
-        tag = result.device if result.device.startswith("online:") else result.device.upper()
-        self.meta_label.setText(f"{tag} · {result.elapsed_ms} ms{inv_tip}")
-
         copied_suffix = ""
         if self._config.auto_copy_format != "none" and result.latex:
             formatted = format_latex(result.latex, self._config.auto_copy_format)
             QApplication.clipboard().setText(formatted)
             copied_suffix = "，已自动复制到剪贴板"
 
-        if fallback_note:
-            self.status_bar.showMessage(f"{fallback_note}{copied_suffix}", 7000)
-        else:
-            self.status_bar.showMessage(f"识别完成（{result.elapsed_ms} ms）{copied_suffix}", 5000)
+        history_err = ""
+        try:
+            record = self._store.add_record(
+                latex=result.latex,
+                image_png_bytes=png_bytes,
+                device=result.device,
+                elapsed_ms=result.elapsed_ms,
+            )
+            self._current_record_id = record.id
+            self.save_edit_btn.setEnabled(False)
+            self._reload_history(select_id=record.id)
+        except Exception as exc:
+            self._current_record_id = None
+            self.save_edit_btn.setEnabled(False)
+            history_err = f"（历史保存失败：{exc}）"
 
-    def _on_recognize_failed(self, err: str) -> None:
+        inv_tip = " · 已自动反色" if result.inverted else ""
+        tag = result.device if result.device.startswith("online:") else result.device.upper()
+        self.meta_label.setText(f"{tag} · {result.elapsed_ms} ms{inv_tip}")
+
+        if fallback_note:
+            self.status_bar.showMessage(f"{fallback_note}{copied_suffix}{history_err}", 7000)
+        else:
+            self.status_bar.showMessage(
+                f"识别完成（{result.elapsed_ms} ms）{copied_suffix}{history_err}", 5000
+            )
+
+    def _on_recognize_failed(self, job_id: int, err: str) -> None:
+        if self._shutting_down or job_id != self._active_ocr_job_id:
+            return
         self.capture_btn.setEnabled(True)
         self.paste_btn.setEnabled(True)
         self.open_btn.setEnabled(True)
@@ -1511,6 +1665,8 @@ class MainWindow(QMainWindow):
 
     def check_updates(self, silent: bool = False) -> None:
         """检查 GitHub Releases 最新版本。"""
+        if self._shutting_down or self._update_dialog_open:
+            return
         if self._update_worker is not None and self._update_worker.isRunning():
             if not silent:
                 self.status_bar.showMessage("正在检查更新，请稍候...", 3000)
@@ -1526,6 +1682,8 @@ class MainWindow(QMainWindow):
         self._update_worker.start()
 
     def _on_update_checked(self, result: UpdateCheckResult) -> None:
+        if self._shutting_down:
+            return
         self.update_btn.setEnabled(True)
         self.update_btn.setText("检查更新")
         silent = self._update_check_silent
@@ -1544,11 +1702,18 @@ class MainWindow(QMainWindow):
         if silent and self._config.skipped_version == info.version:
             return
 
+        if self._update_dialog_open:
+            return
+
         self.status_bar.showMessage(f"发现新版本 v{info.version}", 6000)
-        dlg = UpdateDialog(info, github_mirror=self._config.github_mirror, parent=self)
-        dlg.skip_requested.connect(self._on_skip_update_version)
-        dlg.install_ready.connect(self.quit_application)
-        dlg.exec()
+        self._update_dialog_open = True
+        try:
+            dlg = UpdateDialog(info, github_mirror=self._config.github_mirror, parent=self)
+            dlg.skip_requested.connect(self._on_skip_update_version)
+            dlg.install_ready.connect(self.quit_application)
+            dlg.exec()
+        finally:
+            self._update_dialog_open = False
 
     def _on_skip_update_version(self, version: str) -> None:
         self._config.skipped_version = version

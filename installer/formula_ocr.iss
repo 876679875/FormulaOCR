@@ -1,8 +1,8 @@
 ; FormulaOCR 完整 Windows 安装包脚本（Inno Setup 6）
-; 通过 ISCC 传入 /DMyAppVersion=1.2.0 /DSourceDistDir=... /DModelDir=... /DOutputDir=...
+; 统一使用当前用户级安装（PrivilegesRequired=lowest），免 UAC 弹窗且与增量更新权限一致。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.0"
+  #define MyAppVersion "1.3.0"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "..\dist\FormulaOCR"
@@ -32,7 +32,6 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 OutputDir={#OutputDir}
 OutputBaseFilename=FormulaOCR-v{#MyAppVersion}-Setup
 SetupIconFile=..\assets\app.ico

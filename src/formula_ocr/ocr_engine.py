@@ -202,7 +202,33 @@ def strip_bold_latex(text: str) -> str:
                     k += 1
                 if depth == 0:
                     inner = text[j + 1 : k - 1].strip()
-                    out.append(inner)
+                    prefix_str = "".join(out)
+                    prefix_rstripped = prefix_str.rstrip()
+                    needs_group = (
+                        bool(prefix_rstripped)
+                        and prefix_rstripped[-1] in ("^", "_")
+                        and len(inner) > 1
+                        and not (inner.startswith("{") and inner.endswith("}"))
+                    )
+                    if needs_group:
+                        replacement = "{" + inner + "}"
+                    else:
+                        replacement = inner
+                        # 保护前序控制序列与首字母边界（如 \sin\mathbf{x} -> \sin x）
+                        if (
+                            re.search(r"\\[A-Za-z]+$", prefix_str)
+                            and replacement
+                            and replacement[0].isalpha()
+                        ):
+                            replacement = " " + replacement
+                        # 保护内部末尾控制序列与后续字母边界（如 \mathbf{\alpha}x -> \alpha x）
+                        if (
+                            k < n
+                            and text[k].isalpha()
+                            and re.search(r"\\[A-Za-z]+$", replacement)
+                        ):
+                            replacement = replacement + " "
+                    out.append(replacement)
                     i = k
                     changed = True
                     continue
@@ -323,10 +349,17 @@ def post_process_latex(text: str, strip_bold: bool = False) -> str:
         text = strip_bold_latex(text)
 
     # 统一单字母变量的正斜体：除微分号 \mathrm{d} 外，将单字母 \mathrm{x} 还原为标准数学斜体 x
-    # （保留多字母单词/下标如 \mathrm{HF}、\mathrm{mean} 为正体）
+    # （保留多字母单词/下标如 \mathrm{HF}、\mathrm{mean} 为正体，并保护前序命令如 \sin\mathrm{x} -> \sin x）
+    def _replace_single_mathrm(match: re.Match[str]) -> str:
+        letter = match.group(1)
+        before = match.string[: match.start()]
+        if re.search(r"\\[A-Za-z]+$", before):
+            return " " + letter
+        return letter
+
     text = re.sub(
         r"\\mathrm\s*\{\s*([A-Za-ce-z])\s*\}",
-        r"\1",
+        _replace_single_mathrm,
         text,
     )
     # 清理类似 \mathrm{H F} 内部被模型拆散的单字母空格
@@ -468,8 +501,23 @@ class _OnnxMfrRunner:
         return self._tokenizer.decode(token_ids, skip_special_tokens=True)
 
 
+REQUIRED_MODEL_FILES: tuple[str, ...] = (
+    "encoder_model.onnx",
+    "decoder_model.onnx",
+    "tokenizer.json",
+)
+
+
+def is_model_dir_complete(model_dir: Path) -> bool:
+    """检查本地 ONNX 模型目录是否包含完整的编码器、解码器与分词器文件。"""
+    return all(
+        (model_dir / name).is_file() and (model_dir / name).stat().st_size > 0
+        for name in REQUIRED_MODEL_FILES
+    )
+
+
 class FormulaOCREngine:
-    """线程安全的本地公式识别引擎。"""
+    """线程安全的本地公式识别引擎（配置状态锁与推理执行锁分离，避免阻塞 UI）。"""
 
     def __init__(
         self,
@@ -477,10 +525,12 @@ class FormulaOCREngine:
         hf_endpoint: str = "",
         model_dir: str = "",
     ) -> None:
-        self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._infer_lock = threading.Lock()
+        self._config_gen = 0
         self._device_mode: DeviceMode = device_mode
-        self._hf_endpoint = hf_endpoint.strip()
-        self._model_dir = model_dir.strip()
+        self._hf_endpoint = str(hf_endpoint or "").strip()
+        self._model_dir = str(model_dir or "").strip()
         self._model = None
         self._active_device: str = "cpu"
         self._fallback_reason: str = ""
@@ -488,15 +538,18 @@ class FormulaOCREngine:
 
     @property
     def active_device(self) -> str:
-        return self._active_device
+        with self._state_lock:
+            return self._active_device
 
     @property
     def fallback_reason(self) -> str:
-        return self._fallback_reason
+        with self._state_lock:
+            return self._fallback_reason
 
     @property
     def is_loaded(self) -> bool:
-        return self._model is not None
+        with self._state_lock:
+            return self._model is not None
 
     @property
     def hardware(self) -> HardwareStatus:
@@ -504,17 +557,23 @@ class FormulaOCREngine:
             self._hardware = detect_hardware()
         return self._hardware
 
-    def get_model_cache_dir(self) -> Path:
-        if self._model_dir:
-            return Path(self._model_dir)
+    def get_model_cache_dir(self, model_dir_override: str | None = None) -> Path:
+        custom_dir = (
+            model_dir_override
+            if model_dir_override is not None
+            else self._model_dir
+        )
+        if custom_dir:
+            return Path(custom_dir)
         candidates = [
             root / "models" / DEFAULT_LOCAL_MODEL_SUBDIR
             for root in get_resource_roots()
         ]
+        data_model_dir = get_default_data_dir() / "models" / DEFAULT_LOCAL_MODEL_SUBDIR
+        if data_model_dir not in candidates:
+            candidates.append(data_model_dir)
         for path in candidates:
-            if (path / "encoder_model.onnx").exists() and (
-                path / "decoder_model.onnx"
-            ).exists():
+            if is_model_dir_complete(path):
                 return path
         return candidates[0]
 
@@ -524,48 +583,70 @@ class FormulaOCREngine:
         hf_endpoint: str | None = None,
         model_dir: str | None = None,
     ) -> bool:
-        """更新配置，若核心推理参数变化则标记需要重新加载模型。"""
+        """更新配置（不等待长耗时推理锁），若核心推理参数变化则标记需要重新加载模型。"""
         need_reload = False
-        with self._lock:
+        with self._state_lock:
             if device_mode is not None and device_mode != self._device_mode:
                 self._device_mode = device_mode
                 need_reload = True
-            if hf_endpoint is not None and hf_endpoint.strip() != self._hf_endpoint:
-                self._hf_endpoint = hf_endpoint.strip()
-            if model_dir is not None and model_dir.strip() != self._model_dir:
-                self._model_dir = model_dir.strip()
+            if hf_endpoint is not None and str(hf_endpoint).strip() != self._hf_endpoint:
+                self._hf_endpoint = str(hf_endpoint).strip()
+            if model_dir is not None and str(model_dir).strip() != self._model_dir:
+                self._model_dir = str(model_dir).strip()
                 need_reload = True
             if need_reload:
+                self._config_gen += 1
                 self._model = None
         return need_reload
 
-    def _resolve_target_device(self) -> Literal["cuda", "cpu"]:
-        if self._device_mode == "cpu":
+    def _resolve_target_device(self, device_mode: DeviceMode | None = None) -> Literal["cuda", "cpu"]:
+        mode = device_mode if device_mode is not None else self._device_mode
+        if mode == "cpu":
             return "cpu"
         hw = self.hardware
-        if self._device_mode == "cuda":
+        if mode == "cuda":
             return "cuda" if hw.cuda_available else "cpu"
         return hw.recommended_device
 
-    def _ensure_model_files(self, progress_cb: ProgressCallback | None = None) -> str:
-        target_dir = self.get_model_cache_dir()
-        encoder_onnx = target_dir / "encoder_model.onnx"
-        decoder_onnx = target_dir / "decoder_model.onnx"
-        if encoder_onnx.exists() and decoder_onnx.exists():
+    def _ensure_model_files(
+        self,
+        progress_cb: ProgressCallback | None = None,
+        *,
+        hf_endpoint: str | None = None,
+        model_dir_override: str | None = None,
+    ) -> str:
+        target_dir = self.get_model_cache_dir(model_dir_override=model_dir_override)
+        if is_model_dir_complete(target_dir):
             return str(target_dir)
 
-        target_dir.mkdir(parents=True, exist_ok=True)
+        # 若安装目录模型只读不可写，自动回退到可写的数据目录下下载修复
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            probe = target_dir / ".write_probe"
+            probe.write_bytes(b"ok")
+            probe.unlink(missing_ok=True)
+        except OSError:
+            target_dir = get_default_data_dir() / "models" / DEFAULT_LOCAL_MODEL_SUBDIR
+            target_dir.mkdir(parents=True, exist_ok=True)
+            if is_model_dir_complete(target_dir):
+                return str(target_dir)
+
         if progress_cb:
-            progress_cb("首次运行，正在下载本地公式识别模型 mfr-1.5 (ONNX)...")
+            progress_cb("首次运行或模型不完整，正在下载本地公式识别模型 mfr-1.5 (ONNX)...")
 
         from huggingface_hub import snapshot_download
 
-        endpoints: list[str | None] = []
-        if self._hf_endpoint:
-            endpoints.append(self._hf_endpoint)
-            endpoints.append(None)
+        custom_ep = (
+            hf_endpoint.strip()
+            if hf_endpoint is not None
+            else self._hf_endpoint
+        )
+        endpoints: list[str] = []
+        if custom_ep:
+            endpoints.append(custom_ep)
+            endpoints.append("https://huggingface.co")
         else:
-            endpoints.append(None)
+            endpoints.append("https://huggingface.co")
             endpoints.append("https://hf-mirror.com")
 
         last_exc: Exception | None = None
@@ -573,11 +654,15 @@ class FormulaOCREngine:
             try:
                 if idx > 0 and progress_cb:
                     progress_cb("首选源下载失败，正在自动切换备选源重试...")
+                # 公开模型显式设置 token=False，避免向第三方镜像发送用户本地 HF 凭据
                 snapshot_download(
                     repo_id=DEFAULT_HF_REPO,
                     local_dir=str(target_dir),
                     endpoint=ep,
+                    token=False,
                 )
+                if not is_model_dir_complete(target_dir):
+                    raise RuntimeError(f"模型下载后缺少必需文件：{REQUIRED_MODEL_FILES}")
                 return str(target_dir)
             except Exception as exc:
                 last_exc = exc
@@ -590,43 +675,54 @@ class FormulaOCREngine:
         device: str,
         progress_cb: ProgressCallback | None = None,
     ):
-        """确保模型文件就绪并初始化 ONNX 推理器。"""
-        if self._hf_endpoint:
-            os.environ["HF_ENDPOINT"] = self._hf_endpoint
-        elif "HF_ENDPOINT" in os.environ:
-            os.environ.pop("HF_ENDPOINT", None)
-
-        model_path = self._ensure_model_files(progress_cb=progress_cb)
+        """确保模型文件就绪并初始化 ONNX 推理器（不修改全局 HF_ENDPOINT）。"""
+        with self._state_lock:
+            ep = self._hf_endpoint
+            mdir = self._model_dir
+        model_path = self._ensure_model_files(
+            progress_cb=progress_cb,
+            hf_endpoint=ep,
+            model_dir_override=mdir,
+        )
         return _OnnxMfrRunner(model_dir=model_path, device=device)
 
     def load(self, progress_cb: ProgressCallback | None = None) -> str:
         """加载公式识别模型，CUDA 失败时自动回退到 CPU。"""
-        with self._lock:
-            if self._model is not None:
-                return self._active_device
+        with self._infer_lock:
+            with self._state_lock:
+                if self._model is not None:
+                    return self._active_device
+                gen = self._config_gen
+                device_mode = self._device_mode
 
-            self._fallback_reason = ""
-            target = self._resolve_target_device()
+            fallback_reason = ""
+            target = self._resolve_target_device(device_mode)
 
-            if self._device_mode == "cuda" and not self.hardware.cuda_available:
-                self._fallback_reason = "当前 ONNX Runtime 不支持 CUDA，已自动回退到 CPU"
+            if device_mode == "cuda" and not self.hardware.cuda_available:
+                fallback_reason = "当前 ONNX Runtime 不支持 CUDA，已自动回退到 CPU"
 
             if progress_cb:
                 progress_cb(f"正在加载本地公式模型 mfr-1.5（{target.upper()}）...")
 
             try:
-                self._model = self._build_backend_model(target, progress_cb=progress_cb)
-                self._active_device = target
-                return self._active_device
+                built_model = self._build_backend_model(target, progress_cb=progress_cb)
+                active_device = target
             except Exception as first_exc:
                 if target != "cpu":
-                    self._fallback_reason = f"GPU 初始化失败（{first_exc}），已自动回退到 CPU"
+                    fallback_reason = f"GPU 初始化失败（{first_exc}），已自动回退到 CPU"
                     if progress_cb:
                         progress_cb("GPU 初始化失败，正在自动切换到 CPU 加载模型...")
-                    self._model = self._build_backend_model("cpu", progress_cb=progress_cb)
-                    self._active_device = "cpu"
-                    return self._active_device
-                raise
+                    built_model = self._build_backend_model("cpu", progress_cb=progress_cb)
+                    active_device = "cpu"
+                else:
+                    raise
+
+            with self._state_lock:
+                if self._config_gen == gen:
+                    self._model = built_model
+                    self._active_device = active_device
+                    self._fallback_reason = fallback_reason
+                return self._active_device
 
     @staticmethod
     def _extract_latex_text(raw_output) -> str:
@@ -648,20 +744,27 @@ class FormulaOCREngine:
         strip_bold: bool = False,
     ) -> RecognizeResult:
         """识别单张公式图片，返回规范化后的 LaTeX 与耗时信息。"""
-        if not self.is_loaded:
+        with self._state_lock:
+            model = self._model
+            device_used = self._active_device
+
+        if model is None:
             self.load(progress_cb=progress_cb)
+            with self._state_lock:
+                model = self._model
+                device_used = self._active_device
+
+        if model is None:
+            raise RuntimeError("公式识别模型尚未加载")
 
         processed, inverted = preprocess_formula_image(image)
         if progress_cb:
-            progress_cb(f"正在识别公式（{self._active_device.upper()}）...")
+            progress_cb(f"正在识别公式（{device_used.upper()}）...")
 
-        with self._lock:
-            if self._model is None:
-                raise RuntimeError("公式识别模型尚未加载")
+        with self._infer_lock:
             t0 = time.perf_counter()
-            raw_out = self._model.recognize(processed)
+            raw_out = model.recognize(processed)
             elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
-            device_used = self._active_device
 
         raw_text = self._extract_latex_text(raw_out).strip()
         cleaned = post_process_latex(raw_text, strip_bold=strip_bold)

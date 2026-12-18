@@ -1,4 +1,4 @@
-"""一键打包脚本：构建 PyInstaller 产物、编译 Inno Setup 完整/增量安装包并生成校验清单。"""
+"""一键打包脚本：校验版本一致性、构建 PyInstaller 产物、编译 Inno Setup 完整/增量安装包并生成校验清单。"""
 
 from __future__ import annotations
 
@@ -6,16 +6,24 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from formula_ocr import GITHUB_REPO, RUNTIME_REVISION, __version__  # noqa: E402
-from formula_ocr.ocr_engine import DEFAULT_HF_REPO, DEFAULT_LOCAL_MODEL_SUBDIR  # noqa: E402
+from formula_ocr.ocr_engine import (  # noqa: E402
+    DEFAULT_HF_REPO,
+    DEFAULT_LOCAL_MODEL_SUBDIR,
+    REQUIRED_MODEL_FILES,
+    is_model_dir_complete,
+)
+from formula_ocr.updater import is_valid_version  # noqa: E402
 
 
 def compute_sha256(path: Path) -> str:
@@ -43,14 +51,43 @@ def find_iscc() -> Path | None:
     return None
 
 
+def verify_version_consistency(target_version: str) -> None:
+    """强制校验 --version、__init__.py、pyproject.toml 与 version_info.txt 四处版本完全一致。"""
+    if not is_valid_version(target_version):
+        raise ValueError(f"版本号必须严格符合 X.Y.Z 格式，收到：{target_version!r}")
+
+    if __version__ != target_version:
+        raise RuntimeError(
+            f"版本不一致：目标版本为 {target_version}，但 src/formula_ocr/__init__.py 中为 {__version__}"
+        )
+
+    pyproject_text = (PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    m_py = re.search(r'(?m)^version\s*=\s*"([^"]+)"\s*$', pyproject_text)
+    if not m_py or m_py.group(1) != target_version:
+        actual = m_py.group(1) if m_py else "<未找到>"
+        raise RuntimeError(
+            f"版本不一致：目标版本为 {target_version}，但 pyproject.toml 中为 {actual}"
+        )
+
+    ver_info_text = (PROJECT_ROOT / "version_info.txt").read_text(encoding="utf-8")
+    parts = tuple(int(x) for x in target_version.split(".")) + (0,)
+    expected_tuple = f"({parts[0]}, {parts[1]}, {parts[2]}, {parts[3]})"
+    expected_str = f"{target_version}.0"
+    if f"filevers={expected_tuple}" not in ver_info_text or f"prodvers={expected_tuple}" not in ver_info_text:
+        raise RuntimeError(f"version_info.txt 中的 filevers/prodvers 未同步为 {expected_tuple}")
+    if (
+        f"StringStruct('FileVersion', '{expected_str}')" not in ver_info_text
+        or f"StringStruct('ProductVersion', '{expected_str}')" not in ver_info_text
+    ):
+        raise RuntimeError(f"version_info.txt 中的 FileVersion/ProductVersion 未同步为 {expected_str}")
+
+
 def ensure_model_dir(model_dir: Path, allow_download: bool) -> None:
-    enc = model_dir / "encoder_model.onnx"
-    dec = model_dir / "decoder_model.onnx"
-    if enc.exists() and dec.exists():
+    if is_model_dir_complete(model_dir):
         return
     if not allow_download:
         raise FileNotFoundError(
-            f"未找到本地 ONNX 模型：{model_dir}（可加 --download-model 自动拉取）"
+            f"本地 ONNX 模型不完整（需要 {REQUIRED_MODEL_FILES}）：{model_dir}（可加 --download-model 自动拉取）"
         )
     from huggingface_hub import snapshot_download
 
@@ -59,7 +96,11 @@ def ensure_model_dir(model_dir: Path, allow_download: bool) -> None:
     snapshot_download(
         repo_id=DEFAULT_HF_REPO,
         local_dir=str(model_dir),
+        endpoint="https://huggingface.co",
+        token=False,
     )
+    if not is_model_dir_complete(model_dir):
+        raise RuntimeError(f"模型下载后仍缺少必需文件：{REQUIRED_MODEL_FILES}")
 
 
 def run_cmd(cmd: list[str], cwd: Path = PROJECT_ROOT) -> None:
@@ -67,6 +108,22 @@ def run_cmd(cmd: list[str], cwd: Path = PROJECT_ROOT) -> None:
     proc = subprocess.run(cmd, cwd=str(cwd), check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"命令执行失败（exit={proc.returncode}）：{' '.join(cmd)}")
+
+
+def stage_clean_dist(dist_app_dir: Path, staging_dir: Path) -> None:
+    """使用白名单方式复制干净的程序文件，绝不删除 dist 中可能属于开发者的 data 目录。"""
+    if (dist_app_dir / "data").exists():
+        raise RuntimeError(
+            f"检测到 {dist_app_dir / 'data'} 存在运行数据目录！为防止误删用户数据或泄露隐私，已终止打包，请先手动备份移走该目录。"
+        )
+    exe_src = dist_app_dir / "FormulaOCR.exe"
+    internal_src = dist_app_dir / "_internal"
+    if not exe_src.is_file() or not internal_src.is_dir():
+        raise FileNotFoundError(f"打包产物缺少 FormulaOCR.exe 或 _internal：{dist_app_dir}")
+
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(exe_src, staging_dir / "FormulaOCR.exe")
+    shutil.copytree(internal_src, staging_dir / "_internal")
 
 
 def build_manifest(
@@ -103,14 +160,27 @@ def build_manifest(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="构建 FormulaOCR Windows 安装包")
-    parser.add_argument("--version", default=__version__, help="发布版本号（默认读取 __version__）")
+    parser.add_argument("--version", default=__version__, help="发布版本号（须与源码版本一致）")
     parser.add_argument("--notes", default="", help="本次更新说明")
+    parser.add_argument("--notes-file", default="", help="从 UTF-8 文本文件读取多行更新说明")
     parser.add_argument("--download-model", action="store_true", help="模型缺失时从 Hugging Face 自动拉取")
     parser.add_argument("--skip-pyinstaller", action="store_true", help="跳过 PyInstaller，直接复用 dist/FormulaOCR")
     parser.add_argument("--update-manifest", action="store_true", help="同步覆写仓库根目录 latest.json")
     args = parser.parse_args()
 
     version = args.version.strip().lstrip("vV")
+    verify_version_consistency(version)
+
+    notes = args.notes
+    if args.notes_file:
+        notes = Path(args.notes_file).read_text(encoding="utf-8")
+
+    iscc = find_iscc()
+    if iscc is None:
+        raise FileNotFoundError(
+            "未检测到 Inno Setup 6（ISCC.exe）。可运行 `winget install JRSoftware.InnoSetup` 安装后再试。"
+        )
+
     model_dir = PROJECT_ROOT / "models" / DEFAULT_LOCAL_MODEL_SUBDIR
     dist_app_dir = PROJECT_ROOT / "dist" / "FormulaOCR"
     output_dir = PROJECT_ROOT / "release_out"
@@ -118,6 +188,10 @@ def main() -> int:
     ensure_model_dir(model_dir, allow_download=args.download_model)
 
     if not args.skip_pyinstaller:
+        if (dist_app_dir / "data").exists():
+            raise RuntimeError(
+                f"检测到 {dist_app_dir / 'data'} 存在运行数据，为防 PyInstaller 覆盖清空，请先备份移走该目录。"
+            )
         run_cmd(
             [
                 sys.executable,
@@ -129,42 +203,33 @@ def main() -> int:
             ]
         )
 
-    if not (dist_app_dir / "FormulaOCR.exe").exists():
-        raise FileNotFoundError(f"未找到打包后的 FormulaOCR.exe：{dist_app_dir}")
-
-    # 严格清理可能存在的运行期 data 目录，避免隐私进入安装包
-    leaked_data = dist_app_dir / "data"
-    if leaked_data.exists():
-        shutil.rmtree(leaked_data)
-
-    iscc = find_iscc()
-    if iscc is None:
-        raise FileNotFoundError(
-            "未检测到 Inno Setup 6（ISCC.exe）。可运行 `winget install JRSoftware.InnoSetup` 安装后再试。"
-        )
-
     output_dir.mkdir(parents=True, exist_ok=True)
-    common_defs = [
-        f"/DMyAppVersion={version}",
-        f"/DSourceDistDir={dist_app_dir}",
-        f"/DOutputDir={output_dir}",
-    ]
 
-    run_cmd(
-        [
-            str(iscc),
-            *common_defs,
-            f"/DModelDir={model_dir}",
-            str(PROJECT_ROOT / "installer" / "formula_ocr.iss"),
+    with tempfile.TemporaryDirectory(prefix="formula_ocr_stage_") as tmp_dir:
+        staging_dir = Path(tmp_dir) / "FormulaOCR"
+        stage_clean_dist(dist_app_dir, staging_dir)
+
+        common_defs = [
+            f"/DMyAppVersion={version}",
+            f"/DSourceDistDir={staging_dir}",
+            f"/DOutputDir={output_dir}",
         ]
-    )
-    run_cmd(
-        [
-            str(iscc),
-            *common_defs,
-            str(PROJECT_ROOT / "installer" / "formula_ocr_patch.iss"),
-        ]
-    )
+
+        run_cmd(
+            [
+                str(iscc),
+                *common_defs,
+                f"/DModelDir={model_dir}",
+                str(PROJECT_ROOT / "installer" / "formula_ocr.iss"),
+            ]
+        )
+        run_cmd(
+            [
+                str(iscc),
+                *common_defs,
+                str(PROJECT_ROOT / "installer" / "formula_ocr_patch.iss"),
+            ]
+        )
 
     setup_exe = output_dir / f"FormulaOCR-v{version}-Setup.exe"
     update_exe = output_dir / f"FormulaOCR-v{version}-Update.exe"
@@ -175,7 +240,7 @@ def main() -> int:
         version=version,
         repo=GITHUB_REPO,
         runtime_revision=RUNTIME_REVISION,
-        notes=args.notes,
+        notes=notes,
         setup_exe=setup_exe,
         update_exe=update_exe,
     )

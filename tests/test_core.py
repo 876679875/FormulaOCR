@@ -747,6 +747,50 @@ def test_online_presets_and_error_classification(monkeypatch) -> None:
     assert exc_info.value.category == "quota"
 
 
+def test_updater_powershell_spawn_and_readme_changelog(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    from formula_ocr.updater import _powershell_spawn_flags
+
+    if sys.platform == "win32":
+        # 实测使用与 launch_installer_after_exit 完全一致的标志拉起 PowerShell，确认脚本真实执行
+        marker = tmp_path / "ps_ran.txt"
+        script = tmp_path / "check_spawn.ps1"
+        script.write_text(f"Set-Content -Path '{marker}' -Value 'OK'\n", encoding="utf-8-sig")
+        proc = subprocess.Popen(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+                str(script),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=_powershell_spawn_flags(),
+            close_fds=True,
+        )
+        proc.wait(timeout=10)
+        assert proc.returncode == 0
+        assert marker.is_file()
+        assert marker.read_text(encoding="utf-8").strip() == "OK"
+
+    # 验证构建脚本可自动从 README.md 提取对应版本的详细更新日志
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import build_release
+
+    notes_151 = build_release.extract_changelog_notes("1.5.1")
+    assert "CREATE_NO_WINDOW" in notes_151
+    assert "README.md" in notes_151
+    notes_150 = build_release.extract_changelog_notes("1.5.0")
+    assert "Program Files" in notes_150
+
+
 def compute_sha256_bytes(data: bytes) -> str:
     import hashlib
 

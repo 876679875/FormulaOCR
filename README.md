@@ -82,6 +82,11 @@ uv pip install --no-deps -e .
 
 ## 更新日志
 
+### v1.5.1
+- **修复下载完成后未自动拉起安装的关键缺陷**：移除 Windows 启动 PowerShell 更新脚本时与 `CREATE_NO_WINDOW` 冲突的 `DETACHED_PROCESS` 标志，确保退出主程序后可靠静默执行安装并重启新版。
+- **完善更新日志展示**：CI 发版自动从 `README.md` 提取对应版本的完整中文更新说明写入 Release 与 `latest.json`，应用内更新弹窗不再只显示一句话占位符。
+- **优化检查更新实时性与细节**：优先查询实时 GitHub 清单、发版自动刷新 jsDelivr CDN 缓存；修复下载初期 `0 字节` 显示为「未知大小」的文案细节。
+
 ### v1.5.0
 **安装路径、在线 API 体验与界面全面优化**
 - 默认安装路径调整为标准系统目录 `C:\Program Files\FormulaOCR`，支持升级自动覆盖旧版；安装前自动检测并迁移 `v1.2`~`v1.4` 旧用户目录版的用户数据至 `%LOCALAPPDATA%\FormulaOCR` 后清理旧版安装，避免残留双份安装。

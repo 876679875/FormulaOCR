@@ -551,8 +551,8 @@ class _UpdateDownloadWorker(QThread):
             self.failed.emit(str(exc))
 
 
-def _format_size(num_bytes: int) -> str:
-    if num_bytes <= 0:
+def _format_size(num_bytes: int, *, zero_as_unknown: bool = True) -> str:
+    if num_bytes < 0 or (num_bytes == 0 and zero_as_unknown):
         return "未知大小"
     if num_bytes < 1024 * 1024:
         return f"{num_bytes / 1024:.1f} KB"
@@ -707,11 +707,13 @@ class UpdateDialog(QDialog):
             pct = max(0, min(100, int(current * 100 / total)))
             self.progress_bar.setValue(pct)
             self.status_label.setText(
-                f"{message} {_format_size(current)} / {_format_size(total)} ({pct}%)"
+                f"{message} {_format_size(current, zero_as_unknown=False)} / {_format_size(total)} ({pct}%)"
             )
         else:
             self.progress_bar.setRange(0, 0)
-            self.status_label.setText(f"{message} 已下载 {_format_size(current)}")
+            self.status_label.setText(
+                f"{message} 已下载 {_format_size(current, zero_as_unknown=False)}"
+            )
 
     def _on_download_done(self, worker: _UpdateDownloadWorker, file_path_str: str) -> None:
         if self._cancelled or worker is not self._dl_worker or not self.isVisible():

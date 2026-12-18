@@ -126,6 +126,22 @@ def stage_clean_dist(dist_app_dir: Path, staging_dir: Path) -> None:
     shutil.copytree(internal_src, staging_dir / "_internal")
 
 
+def extract_changelog_notes(version: str, readme_path: Path | None = None) -> str:
+    """从 README.md 的「## 更新日志」中自动提取指定版本（### vX.Y.Z）的详细更新说明。"""
+    target_file = readme_path or (PROJECT_ROOT / "README.md")
+    if not target_file.is_file():
+        return ""
+    text = target_file.read_text(encoding="utf-8")
+    ver = version.strip().lstrip("vV")
+    pattern = re.compile(
+        rf"(?ms)^###\s+v?{re.escape(ver)}\s*$\n(.*?)(?=^###\s+|^##\s+|\Z)"
+    )
+    match = pattern.search(text)
+    if not match:
+        return ""
+    return match.group(1).strip()
+
+
 def build_manifest(
     *,
     version: str,
@@ -166,14 +182,22 @@ def main() -> int:
     parser.add_argument("--download-model", action="store_true", help="模型缺失时从 Hugging Face 自动拉取")
     parser.add_argument("--skip-pyinstaller", action="store_true", help="跳过 PyInstaller，直接复用 dist/FormulaOCR")
     parser.add_argument("--update-manifest", action="store_true", help="同步覆写仓库根目录 latest.json")
+    parser.add_argument("--print-notes", action="store_true", help="仅从 README.md 提取并打印该版本的更新日志")
     args = parser.parse_args()
 
     version = args.version.strip().lstrip("vV")
+    if args.print_notes:
+        extracted = extract_changelog_notes(version)
+        print(extracted or f"FormulaOCR v{version} Windows 安装包正式发布。")
+        return 0
+
     verify_version_consistency(version)
 
     notes = args.notes
     if args.notes_file:
         notes = Path(args.notes_file).read_text(encoding="utf-8")
+    if not notes.strip():
+        notes = extract_changelog_notes(version)
 
     iscc = find_iscc()
     if iscc is None:

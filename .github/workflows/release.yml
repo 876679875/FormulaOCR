@@ -78,7 +78,12 @@ jobs:
           }
           $ver = $tag.Substring(1)
           if ([string]::IsNullOrWhiteSpace($notes)) {
-            $notes = "FormulaOCR $tag Windows 安装包正式发布。"
+            $extracted = (python scripts/build_release.py --version "$ver" --print-notes) -join "`n"
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($extracted)) {
+              $notes = $extracted.Trim()
+            } else {
+              $notes = "FormulaOCR $tag Windows 安装包正式发布。"
+            }
           }
           New-Item -ItemType Directory -Force -Path release_out | Out-Null
           Set-Content -Path release_out/release_notes.txt -Value $notes -Encoding UTF8

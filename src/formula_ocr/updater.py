@@ -755,6 +755,14 @@ try {{
 """
 
 
+def _powershell_spawn_flags() -> int:
+    """Windows 下不能同时组合 CREATE_NO_WINDOW 与 DETACHED_PROCESS，否则 powershell.exe 会静默空退。"""
+    return (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    )
+
+
 def launch_installer_after_exit(
     installer_path: Path,
     *,
@@ -796,11 +804,6 @@ def launch_installer_after_exit(
     # 带 UTF-8 BOM，确保 Windows PowerShell 5.1 正确解析中文路径
     script_path.write_text(script_content, encoding="utf-8-sig")
 
-    flags = (
-        getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        | getattr(subprocess, "DETACHED_PROCESS", 0)
-        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    )
     subprocess.Popen(
         [
             "powershell.exe",
@@ -812,7 +815,10 @@ def launch_installer_after_exit(
             "-File",
             str(script_path),
         ],
-        creationflags=flags,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=_powershell_spawn_flags(),
         close_fds=True,
     )
     return script_path

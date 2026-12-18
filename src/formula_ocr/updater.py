@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -407,35 +408,48 @@ def check_for_updates(
     github_mirror: str = "",
     timeout: float = 8.0,
 ) -> UpdateCheckResult:
-    """检查最新版本：清单与校验摘要只从官方可信渠道拉取，绝不经过第三方下载代理。"""
+    """检查最新版本：优先直连实时 GitHub 源，国内不可达时回退 jsDelivr CDN，并防范过期缓存屏蔽新版。"""
     del github_mirror  # 元数据与 SHA-256 严格禁走第三方代理，仅下载大文件时使用镜像
     errors: list[str] = []
+    candidates_found: list[UpdateInfo] = []
 
-    # 优先直连官方渠道获取清单（jsDelivr 官方源 / raw.githubusercontent.com）
-    manifest_urls: list[str] = [
-        f"https://cdn.jsdelivr.net/gh/{repo}@main/latest.json",
-        f"https://raw.githubusercontent.com/{repo}/main/latest.json",
+    # 优先尝试实时无 12 小时缓存延迟的 GitHub raw；失败时再走国内直连友好的 jsDelivr CDN
+    cache_bust = int(time.time())
+    manifest_sources: list[tuple[str, str]] = [
+        ("github-raw", f"https://raw.githubusercontent.com/{repo}/main/latest.json?_t={cache_bust}"),
+        ("jsdelivr", f"https://cdn.jsdelivr.net/gh/{repo}@main/latest.json"),
     ]
 
-    latest_info: UpdateInfo | None = None
-    for url in manifest_urls:
+    for src_name, url in manifest_sources:
         try:
             payload = _fetch_json(url, timeout=timeout)
             info = parse_manifest(
                 payload,
                 repo=repo,
                 current_runtime_revision=current_runtime_revision,
-                source="jsdelivr" if "jsdelivr" in url else "github-raw",
+                source=src_name,
             )
             if info is not None:
-                latest_info = info
-                break
-            errors.append(f"{url}: 清单版本或 SHA-256 摘要无效")
+                candidates_found.append(info)
+                # 若实时源已命中，或 CDN 已检测到高于当前的新版本，无需多余请求
+                if src_name == "github-raw" or is_newer_version(info.version, current_version):
+                    break
+            else:
+                errors.append(f"{url}: 清单版本或 SHA-256 摘要无效")
         except Exception as exc:
             errors.append(f"{url}: {exc}")
 
-    # 若清单尚未更新或拉取失败，回退至官方 GitHub Releases API 并核对官方 SHA256SUMS.txt
-    if latest_info is None:
+    # 若尚未获得更新版本（或仅命中了可能过期的 CDN 缓存），再复核官方 GitHub Releases API
+    best_so_far = (
+        max(candidates_found, key=lambda x: parse_version(x.version))
+        if candidates_found
+        else None
+    )
+    need_api_check = best_so_far is None or (
+        best_so_far.source == "jsdelivr" and not is_newer_version(best_so_far.version, current_version)
+    )
+
+    if need_api_check:
         api_url = f"https://api.github.com/repos/{repo}/releases/latest"
         try:
             payload = _fetch_json(api_url, timeout=timeout)
@@ -459,18 +473,22 @@ def check_for_updates(
                                 sha_map = parsed_map
                     break
 
-            latest_info = parse_github_release(
+            api_info = parse_github_release(
                 payload,
                 repo=repo,
                 sha256_map=sha_map,
                 current_runtime_revision=current_runtime_revision,
             )
+            if api_info is not None:
+                candidates_found.append(api_info)
         except Exception as exc:
             errors.append(f"{api_url}: {exc}")
 
-    if latest_info is None:
+    if not candidates_found:
         summary = errors[-1] if errors else "未找到带有效 SHA-256 校验信息的发布版本"
         raise RuntimeError(f"检查更新失败：{summary}")
+
+    latest_info = max(candidates_found, key=lambda x: parse_version(x.version))
 
     return UpdateCheckResult(
         has_update=is_newer_version(latest_info.version, current_version),

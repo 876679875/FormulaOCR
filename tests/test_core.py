@@ -438,7 +438,61 @@ def test_updater_github_release_fallback_and_download(monkeypatch, tmp_path: Pat
     chk = check_for_updates(current_version="1.2.0", current_runtime_revision=1)
     assert chk.has_update is True
     assert chk.latest is not None
-    assert chk.latest.source == "jsdelivr"
+    assert chk.latest.source == "github-raw"
+
+    # 回归：当 github-raw 失败且 jsDelivr 返回过期旧缓存时，应继续复核 GitHub Releases API 发现新版
+    def stale_cdn_then_api(url: str, **kwargs):
+        if "raw.githubusercontent.com" in url:
+            raise RuntimeError("timeout")
+        if "cdn.jsdelivr.net" in url:
+            class StaleCdnResp:
+                status_code = 200
+                def json(self):
+                    return {
+                        "version": "1.4.1",
+                        "tag": "v1.4.1",
+                        "runtime_revision": 3,
+                        "installer": {
+                            "name": "FormulaOCR-v1.4.1-Setup.exe",
+                            "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.4.1/FormulaOCR-v1.4.1-Setup.exe",
+                            "sha256": expected_sha,
+                            "size": 100,
+                        },
+                    }
+            return StaleCdnResp()
+        if "api.github.com" in url:
+            class FreshApiResp:
+                status_code = 200
+                def json(self):
+                    return {
+                        "tag_name": "v1.5.0",
+                        "body": "新版发布\n<!-- runtime_revision:4 -->",
+                        "html_url": "https://github.com/876679875/FormulaOCR/releases/tag/v1.5.0",
+                        "assets": [
+                            {
+                                "name": "FormulaOCR-v1.5.0-Setup.exe",
+                                "browser_download_url": "https://github.com/876679875/FormulaOCR/releases/download/v1.5.0/FormulaOCR-v1.5.0-Setup.exe",
+                                "size": 160_000_000,
+                            },
+                            {
+                                "name": "SHA256SUMS.txt",
+                                "browser_download_url": "https://github.com/876679875/FormulaOCR/releases/download/v1.5.0/SHA256SUMS.txt",
+                                "size": 100,
+                            },
+                        ],
+                    }
+            return FreshApiResp()
+        class SumResp:
+            status_code = 200
+            text = f"{expected_sha}  FormulaOCR-v1.5.0-Setup.exe\n"
+        return SumResp()
+
+    monkeypatch.setattr("requests.get", stale_cdn_then_api)
+    chk2 = check_for_updates(current_version="1.4.1", current_runtime_revision=3)
+    assert chk2.has_update is True
+    assert chk2.latest is not None
+    assert chk2.latest.version == "1.5.0"
+    assert chk2.latest.source == "github-api"
 
 
 def test_codex_security_and_compatibility_regressions(monkeypatch, tmp_path: Path) -> None:

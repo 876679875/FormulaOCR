@@ -154,3 +154,16 @@ jobs:
             git push origin main
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+      - name: Purge jsDelivr CDN cache for latest.json
+        shell: pwsh
+        env:
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          $purgeUrl = "https://purge.jsdelivr.net/gh/$env:REPO_SLUG@main/latest.json"
+          try {
+            $resp = Invoke-RestMethod -Uri $purgeUrl -Method Get -TimeoutSec 15
+            Write-Host "jsDelivr purge response:" ($resp | ConvertTo-Json -Compress)
+          } catch {
+            Write-Warning "jsDelivr cache purge failed (non-fatal): $_"
+          }

@@ -1,19 +1,19 @@
 {
-  "version": "1.4.1",
-  "tag": "v1.4.1",
-  "runtime_revision": 3,
-  "release_url": "https://github.com/876679875/FormulaOCR/releases/tag/v1.4.1",
-  "notes": "FormulaOCR v1.4.1 Windows 安装包正式发布。",
+  "version": "1.5.0",
+  "tag": "v1.5.0",
+  "runtime_revision": 4,
+  "release_url": "https://github.com/876679875/FormulaOCR/releases/tag/v1.5.0",
+  "notes": "FormulaOCR v1.5.0 Windows 安装包正式发布。",
   "installer": {
-    "name": "FormulaOCR-v1.4.1-Setup.exe",
-    "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.4.1/FormulaOCR-v1.4.1-Setup.exe",
-    "sha256": "66e53a98fe5a4eb0753e816e2dd47ffc9bf58ec92fc1156c155f243f0607cc05",
-    "size": 165449477
+    "name": "FormulaOCR-v1.5.0-Setup.exe",
+    "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.5.0/FormulaOCR-v1.5.0-Setup.exe",
+    "sha256": "c7aa734dd65e834f0ae087dd1d1cf4c4d6dea1050c47870fae7da5652cac6498",
+    "size": 165452073
   },
   "patch": {
-    "name": "FormulaOCR-v1.4.1-Update.exe",
-    "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.4.1/FormulaOCR-v1.4.1-Update.exe",
-    "sha256": "0167d24f6e6f972e9f1aa6877767680c09c083d4ba2ec04c5d4a3dd76085d0bc",
-    "size": 12757284
+    "name": "FormulaOCR-v1.5.0-Update.exe",
+    "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.5.0/FormulaOCR-v1.5.0-Update.exe",
+    "sha256": "f874f7985be210f773200c4b6379ae15d015df6e09f1a6fbf44d50cb4c45a807",
+    "size": 12774627
   }
 }

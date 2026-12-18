@@ -1,9 +1,9 @@
 # FormulaOCR
 
-[![Release](https://img.shields.io/github/v/release/876679875/formula_ocr)](https://github.com/876679875/formula_ocr/releases)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078d4)](https://github.com/876679875/formula_ocr/releases)
+[![Release](https://img.shields.io/github/v/release/876679875/FormulaOCR)](https://github.com/876679875/FormulaOCR/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078d4)](https://github.com/876679875/FormulaOCR/releases)
 [![Python](https://img.shields.io/badge/python-3.11-3776ab)](https://www.python.org/)
-[![License](https://img.shields.io/github/license/876679875/formula_ocr)](LICENSE)
+[![License](https://img.shields.io/github/license/876679875/FormulaOCR)](LICENSE)
 
 面向 Windows 的数学公式识别桌面工具，支持 **本地离线 ONNX (`mfr-1.5`)** 与 **在线视觉 API** 双模式识别、离线 KaTeX 实时预览、Word 兼容 LaTeX 清洗导出，以及应用内自动更新。
 
@@ -26,7 +26,7 @@
 
 ## 下载与安装
 
-1. 前往 [Releases 页面](https://github.com/876679875/formula_ocr/releases) 下载最新版的 **`FormulaOCR-vX.Y.Z-Setup.exe`**。
+1. 前往 [Releases 页面](https://github.com/876679875/FormulaOCR/releases) 下载最新版的 **`FormulaOCR-vX.Y.Z-Setup.exe`**。
 2. 双击运行安装向导完成安装（默认安装到当前用户目录，无需管理员权限，已内置离线 ONNX 模型，开箱即用）。
 3. 启动后按 `Ctrl+Alt+Q` 框选屏幕公式即可识别并自动复制。
 
@@ -81,6 +81,9 @@ uv pip install --no-deps -e .
 产物会输出在 `release_out/` 目录。
 
 ## 更新日志
+
+### v1.4.1
+- 同步 GitHub 仓库更名为 `876679875/FormulaOCR`，更新客户端内置自动更新仓库地址、安装程序链接与文档徽标。
 
 ### v1.4.0
 **大幅安装包瘦身（Edge WebView2 替换内置 Chromium）**

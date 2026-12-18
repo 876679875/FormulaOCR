@@ -2,7 +2,7 @@
 ; 仅更新 FormulaOCR.exe（约 7~8 MB），安装前强制校验目标目录已存在有效的完整安装。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.4.0"
+  #define MyAppVersion "1.4.1"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "..\dist\FormulaOCR"

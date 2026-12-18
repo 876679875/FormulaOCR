@@ -291,7 +291,7 @@ def test_updater_version_and_manifest_selection() -> None:
     assert is_newer_version("1.2", "1.2.0") is False
     assert is_newer_version("1.1.9", "1.2.0") is False
 
-    raw_url = "https://github.com/876679875/formula_ocr/releases/download/v1.2.1/FormulaOCR-v1.2.1-Update.exe"
+    raw_url = "https://github.com/876679875/FormulaOCR/releases/download/v1.2.1/FormulaOCR-v1.2.1-Update.exe"
     urls = build_candidate_urls(raw_url, github_mirror="mirror.example.com")
     assert urls[0] == f"https://mirror.example.com/{raw_url}"
     assert urls[-1] == raw_url
@@ -308,7 +308,7 @@ def test_updater_version_and_manifest_selection() -> None:
         "notes": "修复复杂公式识别",
         "installer": {
             "name": "FormulaOCR-v1.2.1-Setup.exe",
-            "url": "https://github.com/876679875/formula_ocr/releases/download/v1.2.1/FormulaOCR-v1.2.1-Setup.exe",
+            "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.2.1/FormulaOCR-v1.2.1-Setup.exe",
             "sha256": "a" * 64,
             "size": 280_000_000,
         },
@@ -340,16 +340,16 @@ def test_updater_github_release_fallback_and_download(monkeypatch, tmp_path: Pat
     release_payload = {
         "tag_name": "v1.3.0",
         "body": "新增功能\n<!-- runtime_revision:1 -->",
-        "html_url": "https://github.com/876679875/formula_ocr/releases/tag/v1.3.0",
+        "html_url": "https://github.com/876679875/FormulaOCR/releases/tag/v1.3.0",
         "assets": [
             {
                 "name": "FormulaOCR-v1.3.0-Setup.exe",
-                "browser_download_url": "https://github.com/876679875/formula_ocr/releases/download/v1.3.0/FormulaOCR-v1.3.0-Setup.exe",
+                "browser_download_url": "https://github.com/876679875/FormulaOCR/releases/download/v1.3.0/FormulaOCR-v1.3.0-Setup.exe",
                 "size": 250_000_000,
             },
             {
                 "name": "FormulaOCR-v1.3.0-Update.exe",
-                "browser_download_url": "https://github.com/876679875/formula_ocr/releases/download/v1.3.0/FormulaOCR-v1.3.0-Update.exe",
+                "browser_download_url": "https://github.com/876679875/FormulaOCR/releases/download/v1.3.0/FormulaOCR-v1.3.0-Update.exe",
                 "size": 7_500_000,
             },
         ],
@@ -365,7 +365,7 @@ def test_updater_github_release_fallback_and_download(monkeypatch, tmp_path: Pat
     expected_sha = compute_sha256_bytes(good_bytes)
     asset = UpdateAsset(
         name="FormulaOCR-v1.3.0-Update.exe",
-        url="https://github.com/876679875/formula_ocr/releases/download/v1.3.0/FormulaOCR-v1.3.0-Update.exe",
+        url="https://github.com/876679875/FormulaOCR/releases/download/v1.3.0/FormulaOCR-v1.3.0-Update.exe",
         sha256=expected_sha,
         size=len(good_bytes),
         kind="patch",
@@ -453,7 +453,7 @@ def test_codex_security_and_compatibility_regressions(monkeypatch, tmp_path: Pat
         "runtime_revision": 2,
         "installer": {
             "name": "FormulaOCR-v1.3.1-Setup.exe",
-            "url": "https://github.com/876679875/formula_ocr/releases/download/v1.3.1/FormulaOCR-v1.3.1-Setup.exe",
+            "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.3.1/FormulaOCR-v1.3.1-Setup.exe",
             "sha256": "",
             "size": 100,
         },
@@ -475,7 +475,7 @@ def test_codex_security_and_compatibility_regressions(monkeypatch, tmp_path: Pat
     # P0-02: 非法版本、路径穿越文件名与非本仓库 URL 必须被拒绝
     assert is_valid_version("1.3.0") is True
     assert is_valid_version("../1.3.0") is False
-    assert is_trusted_release_url("https://github.com/876679875/formula_ocr/releases/tag/v1.3.0") is True
+    assert is_trusted_release_url("https://github.com/876679875/FormulaOCR/releases/tag/v1.3.0") is True
     assert is_trusted_release_url("file:///C:/Windows/System32/calc.exe") is False
     assert is_trusted_release_url("https://evil.example/releases/tag/v1.3.0") is False
 
@@ -485,7 +485,7 @@ def test_codex_security_and_compatibility_regressions(monkeypatch, tmp_path: Pat
         "runtime_revision": 2,
         "installer": {
             "name": "../../evil.exe",
-            "url": "https://github.com/876679875/formula_ocr/releases/download/v1.3.1/FormulaOCR-v1.3.1-Setup.exe",
+            "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.3.1/FormulaOCR-v1.3.1-Setup.exe",
             "sha256": "a" * 64,
             "size": 100,
         },
@@ -495,7 +495,7 @@ def test_codex_security_and_compatibility_regressions(monkeypatch, tmp_path: Pat
     # P1-01: runtime_revision 不一致且仅有 patch 时必须返回 None，不得误选 patch
     patch_only = UpdateAsset(
         name="FormulaOCR-v1.3.1-Update.exe",
-        url="https://github.com/876679875/formula_ocr/releases/download/v1.3.1/FormulaOCR-v1.3.1-Update.exe",
+        url="https://github.com/876679875/FormulaOCR/releases/download/v1.3.1/FormulaOCR-v1.3.1-Update.exe",
         sha256="b" * 64,
         size=1024,
         kind="patch",
@@ -506,16 +506,16 @@ def test_codex_security_and_compatibility_regressions(monkeypatch, tmp_path: Pat
     no_rev_release = {
         "tag_name": "v1.3.1",
         "body": "普通更新说明（无 revision 标记）",
-        "html_url": "https://github.com/876679875/formula_ocr/releases/tag/v1.3.1",
+        "html_url": "https://github.com/876679875/FormulaOCR/releases/tag/v1.3.1",
         "assets": [
             {
                 "name": "FormulaOCR-v1.3.1-Setup.exe",
-                "browser_download_url": "https://github.com/876679875/formula_ocr/releases/download/v1.3.1/FormulaOCR-v1.3.1-Setup.exe",
+                "browser_download_url": "https://github.com/876679875/FormulaOCR/releases/download/v1.3.1/FormulaOCR-v1.3.1-Setup.exe",
                 "size": 250_000_000,
             },
             {
                 "name": "FormulaOCR-v1.3.1-Update.exe",
-                "browser_download_url": "https://github.com/876679875/formula_ocr/releases/download/v1.3.1/FormulaOCR-v1.3.1-Update.exe",
+                "browser_download_url": "https://github.com/876679875/FormulaOCR/releases/download/v1.3.1/FormulaOCR-v1.3.1-Update.exe",
                 "size": 8_000_000,
             },
         ],
@@ -545,7 +545,7 @@ def test_codex_security_and_compatibility_regressions(monkeypatch, tmp_path: Pat
         download_update_asset(
             UpdateAsset(
                 name="FormulaOCR-v1.3.1-Update.exe",
-                url="https://github.com/876679875/formula_ocr/releases/download/v1.3.1/FormulaOCR-v1.3.1-Update.exe",
+                url="https://github.com/876679875/FormulaOCR/releases/download/v1.3.1/FormulaOCR-v1.3.1-Update.exe",
                 sha256=cached_sha,
                 size=len(cached_bytes),
                 kind="patch",

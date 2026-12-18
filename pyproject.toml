@@ -1,6 +1,6 @@
 [project]
 name = "formula-ocr"
-version = "1.4.0"
+version = "1.4.1"
 description = "本地离线数学公式识别与 LaTeX 导出桌面工具"
 requires-python = ">=3.11,<3.13"
 dependencies = [

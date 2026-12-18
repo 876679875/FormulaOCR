@@ -2,7 +2,7 @@
 ; 统一使用当前用户级安装（PrivilegesRequired=lowest），免 UAC 弹窗且与增量更新权限一致。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.4.0"
+  #define MyAppVersion "1.4.1"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "..\dist\FormulaOCR"
@@ -16,7 +16,7 @@
 
 #define MyAppName "FormulaOCR"
 #define MyAppPublisher "FormulaOCR"
-#define MyAppURL "https://github.com/876679875/formula_ocr"
+#define MyAppURL "https://github.com/876679875/FormulaOCR"
 #define MyAppExeName "FormulaOCR.exe"
 
 [Setup]

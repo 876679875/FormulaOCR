@@ -1,51 +1,112 @@
 # FormulaOCR
 
-Windows 数学公式识别桌面工具，支持本地离线 ONNX (`mfr-1.5`) 与在线高精度视觉 API 双模式识别、离线 KaTeX 实时预览、Word 兼容 LaTeX 一键导出，以及应用内自动更新。
+[![Release](https://img.shields.io/github/v/release/876679875/formula_ocr)](https://github.com/876679875/formula_ocr/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078d4)](https://github.com/876679875/formula_ocr/releases)
+[![Python](https://img.shields.io/badge/python-3.11-3776ab)](https://www.python.org/)
+[![License](https://img.shields.io/github/license/876679875/formula_ocr)](LICENSE)
 
-## 功能特性
+面向 Windows 的数学公式识别桌面工具，支持 **本地离线 ONNX (`mfr-1.5`)** 与 **在线视觉 API** 双模式识别、离线 KaTeX 实时预览、Word 兼容 LaTeX 清洗导出，以及应用内自动更新。
 
-- **双模式识别**：
-  - 本地离线：纯 `onnxruntime + tokenizers` 驱动 Pix2Text `mfr-1.5` ONNX 模型（纯 CPU 离线推理，不占独显显存，内置深色反色与白边紧裁）。
-  - 在线高精度：兼容 OpenAI 视觉接口（DeepSeek `deepseek-flash`、通义千问 Qwen-VL、智谱 GLM-4V、OpenAI 等），支持自动拉取模型列表与断网自动回退本地离线。
-- **高效交互**：全局快捷键截图（默认 `Ctrl+Alt+Q`，多屏高 DPI 防偏移）、`Ctrl+V` 粘贴图片、拖入图片文件、系统托盘常驻。
-- **Word 兼容 LaTeX 清洗与离线预览**：内置离线 KaTeX 渲染；自动归一化撇号与引号、单字母正斜体统一、可选去除粗体，一键复制纯 LaTeX、`$...$`、`$$...$$`、`\begin{equation}`。
-- **本地历史与在线更新**：SQLite 持久化识别历史与截图；支持应用内检查更新、国内直连镜像回退下载、SHA-256 完整性校验与静默安装升级（自动保留 `data/` 与离线模型）。
+## 核心功能
 
-## 安装使用（普通用户）
+- **双模式公式识别**
+  - **本地离线模式**：基于纯 `onnxruntime + tokenizers` 驱动 Pix2Text `mfr-1.5` ONNX 模型，纯 CPU 推理（约 0.25~0.35s），不占用独显显存，完全断网可用；内置深色底自动反色与背景自适应白边紧裁。
+  - **在线高精度模式**：兼容所有 OpenAI 视觉接口（DeepSeek `deepseek-flash`、通义千问 Qwen-VL、智谱 GLM-4V、OpenAI 等），支持一键拉取模型列表；未配置 Key 或断网/接口异常时自动回退本地离线模型。
+- **高效交互**
+  - 全局快捷键截图识别（默认 `Ctrl+Alt+Q`，支持自定义），多显示器与高 DPI 缩放防偏移选区。
+  - 支持 `Ctrl+V` 粘贴剪贴板截图、直接拖入或打开本地图片文件、重新识别原图。
+  - 支持系统托盘常驻与单实例防多开。
+- **Word 兼容 LaTeX 清洗与离线预览**
+  - 内置离线 KaTeX 渲染引擎，修改 LaTeX 代码实时预览效果。
+  - 自动规整嵌套撇号、全角弯引号、多余空格、单字母变量正斜体（保留 `\mathrm{d}` 及多字母正体下标）与纯英文 `\text{}`，可选自动去除粗体标记（`\mathbf` / `\bf`）。
+  - 一键复制纯 LaTeX、行内 `$...$`、行间 `$$...$$`、`\begin{equation}`，并支持识别后自动复制。
+- **本地历史与应用内在线更新**
+  - 本地 SQLite 持久化识别历史与截图，支持关键词搜索、回看、二次编辑与删除。
+  - 支持启动静默检查与手动检查更新：从官方源拉取清单与 SHA-256，下载安装包时自动按「自定义镜像 -> 内置国内加速节点 -> 直连 GitHub」回退，校验通过后静默升级并重启，自动保留本地 `data/` 配置与离线模型。
 
-前往 [GitHub Releases](https://github.com/876679875/formula_ocr/releases) 下载最新的 `FormulaOCR-vX.Y.Z-Setup.exe` 双击安装即可（内置离线模型，开箱即用）。
+## 下载与安装
 
-已安装旧版后，可在主界面右上角或托盘菜单点击「检查更新」自动完成升级。
+1. 前往 [Releases 页面](https://github.com/876679875/formula_ocr/releases) 下载最新版的 **`FormulaOCR-vX.Y.Z-Setup.exe`**。
+2. 双击运行安装向导完成安装（默认安装到当前用户目录，无需管理员权限，已内置离线 ONNX 模型，开箱即用）。
+3. 启动后按 `Ctrl+Alt+Q` 框选屏幕公式即可识别并自动复制。
 
-## 本地开发与运行
+### 升级说明
+- 已安装旧版后，可直接在主界面右上角或托盘菜单点击 **「检查更新」**，软件会自动下载对应安装包、校验 SHA-256 并静默升级重启。
+- 常规小版本迭代仅需下载约 8 MB 的增量包（`Update.exe`）；底层依赖变化时自动切换为完整安装包（`Setup.exe`）。
+- 如需加速下载，可在 **「设置 -> 更新下载镜像源」** 中填入自定义 HTTPS GitHub 加速前缀。
 
+### 在线高精度模式配置（可选）
+在主界面点击 **「设置」** 填写以下信息即可启用在线模式（API Key 仅保存在本地 `data/config.json`）：
+
+| 常见服务商 | API Base URL 示例 | 推荐视觉模型 |
+| --- | --- | --- |
+| DeepSeek | `https://api.deepseek.com` | `deepseek-flash`（点「自动获取」优先选中） |
+| 阿里云百炼（通义千问） | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-vl-max-latest` |
+| 其他 OpenAI 兼容平台 | 平台提供的 `/v1` 地址 | 填对应视觉模型名或点击「自动获取」 |
+
+## 本地开发与构建
+
+### 运行环境
 ```powershell
 # 1. 创建虚拟环境并安装依赖（推荐 uv）
 uv venv --python 3.11
-uv pip install -e ".[dev]"
+uv pip install -r requirements-build.txt
+uv pip install --no-deps -e .
 
 # 2. 运行单元测试
 .\.venv\Scripts\python.exe -m pytest -v
 
-# 3. 启动桌面端（首次运行如本地无模型会自动下载 mfr-1.5 ONNX）
+# 3. 启动桌面端（本地无模型时首次运行会自动拉取 mfr-1.5 ONNX）
 .\run.bat
 ```
 
-## 发布新版本安装包
+### 发布新版本安装包
 
-### 方式一：GitHub Actions 自动构建（推荐）
-1. 同步更新 `src/formula_ocr/__init__.py`、`pyproject.toml`、`version_info.txt` 中的版本号并提交推送到 `main`。
-2. 创建并推送版本标签（例如 `v1.2.0`）：
+#### 方式一：GitHub Actions 自动构建（推荐）
+1. 同步更新 `src/formula_ocr/__init__.py`、`pyproject.toml`、`version_info.txt` 中的版本号并提交推送到 `main`（若底层依赖变动，同步递增 `RUNTIME_REVISION` 并更新 `requirements-build.txt`）。
+2. 创建并推送版本标签：
    ```powershell
-   git tag v1.2.0
-   git push origin v1.2.0
+   git tag -a v1.3.0 -m "FormulaOCR v1.3.0"
+   git push origin v1.3.0
    ```
-3. GitHub Actions 会自动在 Windows 云端 runner 上跑单测、拉取模型、编译 `FormulaOCR-vX.Y.Z-Setup.exe`（完整安装包）和 `FormulaOCR-vX.Y.Z-Update.exe`（约 8 MB 增量更新包）、发布 Release 并同步更新 `latest.json`。
+3. GitHub Actions 会自动在 `windows-latest` 上跑单测、拉取模型、通过 Inno Setup 编译 `Setup.exe` 与 `Update.exe`、生成 `SHA256SUMS.txt`、发布 Release 并同步更新 `main` 分支的 `latest.json`。
 
-### 方式二：本地构建
-确保已安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)（可通过 `winget install JRSoftware.InnoSetup` 安装）与 `pyinstaller`，然后执行：
+#### 方式二：本地构建
+安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)（可用 `winget install JRSoftware.InnoSetup`），然后运行：
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\build_release.py --update-manifest --notes "版本说明"
+.\.venv\Scripts\python.exe scripts\build_release.py --update-manifest --notes "版本更新说明"
 ```
-产物输出在 `release_out/` 目录。
+
+产物会输出在 `release_out/` 目录。
+
+## 更新日志
+
+### v1.3.0
+**安全与自动更新加固**
+- 收紧更新信任链：版本清单 `latest.json` 与 `SHA256SUMS.txt` 仅从官方可信渠道拉取，第三方镜像只用于传输安装包二进制；强制要求合法 64 位 SHA-256，并在拉起安装程序前二次复核。
+- 严格校验版本号（`X.Y.Z`）、仓库 URL 白名单与缓存目录边界，由客户端生成固定本地安装包文件名，防范路径穿越与非法链接跳转。
+- 修复增量更新兼容性判断：运行库版本（`RUNTIME_REVISION`）未知或不一致时强制使用完整安装包，禁止错误回退到增量包；`RUNTIME_REVISION` 升级至 `2`。
+- 改进静默升级脚本：使用唯一临时文件与脚本防并发冲突，等待旧进程退出超时直接中止安装，新增 `/RESTARTEXITCODE=3010` 与安装日志区分成功、需重启与安装失败。
+- 修复更新弹窗在下载期间按 `Esc` 关闭后仍触发安装的竞态，以及缓存命中未校验取消状态的问题。
+
+**稳定性、识别精度与工程化改进**
+- 修复 LaTeX 清洗在命令与分组边界上的语义破坏（`\mathbf{\alpha}x`、`\sin\mathrm{x}`、`\int\mathrm{t}`、`x^\mathbf{ab}`）。
+- 修复在线 OCR 接口返回 `content: null` 时被错误转成 `'None'` 的问题，改为正常触发本地离线回退。
+- 拆分 `FormulaOCREngine` 配置状态锁与推理执行锁，避免模型加载或推理期间保存设置卡住主界面；下载公开模型显式传入 `token=False` 且不修改全局 `HF_ENDPOINT`，模型完整性检查补齐 `tokenizer.json`。
+- Windows 单实例改为命名互斥量原子抢占并增加 IPC `OK` 确认；关闭「最小化到托盘」后点击窗口关闭按钮可完整退出并收拢后台线程。
+- 增强 `config.json` 字段类型清洗与原子写入；历史截图改存相对文件名并限制删除边界，数据库写入失败时自动回收孤立截图且不阻断结果展示与自动复制；识别任务绑定独立上下文，防止识别中途切换历史造成图文错位。
+- 统一 `Setup.exe` 与 `Update.exe` 为当前用户级安装权限，增量包增加安装前目标目录校验；锁定构建依赖（`requirements-build.txt`），CI 发布流水线增加版本一致性强校验、白名单暂存打包（不删除 `data/`）与全环境变量传参防注入。
+
+### v1.2.0
+- 新增 Windows 标准安装包发布形态：通过 Inno Setup 生成完整离线安装包（`FormulaOCR-v1.2.0-Setup.exe`）与轻量增量更新包（`FormulaOCR-v1.2.0-Update.exe`），不再依赖手动解压 zip。
+- 新增应用内在线自动更新功能：支持启动后台静默检测、主界面与托盘手动检查更新、更新日志与下载进度展示、国内加速镜像回退及自动静默安装重启。
+- 重构打包目录布局，将 114 MB 的 `models/mfr-1.5-onnx` 外置到与 `FormulaOCR.exe` 同级的 `models/` 目录，便于后续增量升级复用本地模型并保留 `data/` 用户数据。
+- 新增 GitHub Actions 自动构建与发布流水线（`.github/workflows/release.yml`）与本地一键打包脚本（`scripts/build_release.py`）。
+
+### v1.1.0
+- 完成 FormulaOCR 双模式桌面端基础版本：纯 ONNX 离线 `mfr-1.5` 识别、OpenAI 兼容在线视觉 API 与断网回退、多屏高 DPI 截图、离线 KaTeX 预览、Word 兼容 LaTeX 清洗导出与 SQLite 历史记录。
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。离线识别模型权重来自开源项目 [Pix2Text MFR-1.5](https://huggingface.co/breezedeus/pix2text-mfr-1.5)，请遵循其对应许可条款。

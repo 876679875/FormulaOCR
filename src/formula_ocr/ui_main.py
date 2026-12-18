@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable
 
 from PIL import Image
-from PySide6.QtCore import QBuffer, QIODevice, QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QBuffer, QIODevice, QRect, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -16,10 +16,12 @@ from PySide6.QtGui import (
     QDragEnterEvent,
     QDropEvent,
     QFont,
+    QFontMetrics,
     QIcon,
     QImage,
     QKeySequence,
     QPainter,
+    QPen,
     QPixmap,
     QShortcut,
 )
@@ -43,8 +45,12 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
+    QSpinBox,
     QSplitter,
     QStatusBar,
+    QStyle,
+    QStyledItemDelegate,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
@@ -53,7 +59,14 @@ from PySide6.QtWidgets import (
 from . import __display_version__, __version__
 from .hotkey import GlobalHotkeyManager, parse_hotkey
 from .ocr_engine import FormulaOCREngine, RecognizeResult
-from .online_ocr import OnlineFormulaOCR, fetch_available_models, infer_default_model
+from .online_ocr import (
+    ONLINE_API_PRESETS,
+    OnlineFormulaOCR,
+    detect_preset_id,
+    fetch_available_models,
+    infer_default_model,
+    test_online_connection,
+)
 from .preview import LatexPreviewWidget
 from .screenshot import MultiScreenCaptureController
 from .storage import (
@@ -222,10 +235,10 @@ class _RecognizeWorker(QThread):
                     )
                     return
                 except Exception as exc:
-                    fallback_note = f"在线识别失败（{exc}），已自动回退本地离线模型"
+                    fallback_note = f"在线识别失败：{exc} 本次已自动回退本地离线模型完成识别。"
                     self.progress.emit("在线识别失败，正在自动切换到本地离线模型...")
             else:
-                fallback_note = "未配置在线 API Key，已使用本地离线模型识别"
+                fallback_note = "尚未配置在线 API Key，本次已自动使用本地离线模型完成识别。"
 
         try:
             res = self._engine.recognize(
@@ -325,6 +338,173 @@ class _FetchModelsWorker(QThread):
             self.finished_ok.emit(models)
         except Exception as exc:
             self.failed.emit(str(exc))
+
+
+class _TestConnectionWorker(QThread):
+    finished_ok = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, base_url: str, api_key: str, model: str, timeout: int) -> None:
+        super().__init__()
+        self._base_url = base_url
+        self._api_key = api_key
+        self._model = model
+        self._timeout = timeout
+
+    def run(self) -> None:
+        try:
+            msg = test_online_connection(
+                self._base_url,
+                self._api_key,
+                self._model,
+                timeout=self._timeout,
+            )
+            self.finished_ok.emit(msg)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class HistoryItemDelegate(QStyledItemDelegate):
+    """自定义历史记录缩略图卡片渲染器：直接显示公式原图缩略图，宽度随面板自适应。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._pixmap_cache: dict[str, QPixmap] = {}
+
+    def clear_cache(self) -> None:
+        self._pixmap_cache.clear()
+
+    def _get_pixmap(self, image_path: str) -> QPixmap | None:
+        if not image_path:
+            return None
+        cached = self._pixmap_cache.get(image_path)
+        if cached is not None:
+            return cached if not cached.isNull() else None
+        p = Path(image_path)
+        pm = QPixmap(str(p)) if p.is_file() else QPixmap()
+        if len(self._pixmap_cache) > 200:
+            self._pixmap_cache.clear()
+        self._pixmap_cache[image_path] = pm
+        return pm if not pm.isNull() else None
+
+    def sizeHint(self, option, index) -> QSize:  # type: ignore[override]
+        width = max(180, option.rect.width())
+        return QSize(width, 88)
+
+    def paint(self, painter: QPainter, option, index) -> None:  # type: ignore[override]
+        rec: HistoryRecord | None = index.data(Qt.ItemDataRole.UserRole)
+        if rec is None:
+            super().paint(painter, option, index)
+            return
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        card_rect = option.rect.adjusted(3, 3, -3, -3)
+        is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        is_hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+
+        if is_selected:
+            bg_color = QColor("#eff6ff")
+            border_color = QColor("#2563eb")
+            border_width = 1.5
+        elif is_hovered:
+            bg_color = QColor("#f8fafc")
+            border_color = QColor("#93c5fd")
+            border_width = 1.0
+        else:
+            bg_color = QColor("#ffffff")
+            border_color = QColor("#e2e8f0")
+            border_width = 1.0
+
+        painter.setBrush(bg_color)
+        painter.setPen(QPen(border_color, border_width))
+        painter.drawRoundedRect(card_rect, 8, 8)
+
+        # 上半区：白色公式原图缩略图框
+        thumb_box = QRect(
+            card_rect.left() + 8,
+            card_rect.top() + 7,
+            max(40, card_rect.width() - 16),
+            48,
+        )
+        painter.setBrush(QColor("#ffffff"))
+        painter.setPen(QPen(QColor("#f1f5f9"), 1.0))
+        painter.drawRoundedRect(thumb_box, 5, 5)
+
+        pm = self._get_pixmap(rec.image_path)
+        if pm is not None and not pm.isNull():
+            inner_rect = thumb_box.adjusted(4, 3, -4, -3)
+            scaled = pm.scaled(
+                inner_rect.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            dx = inner_rect.left() + (inner_rect.width() - scaled.width()) // 2
+            dy = inner_rect.top() + (inner_rect.height() - scaled.height()) // 2
+            painter.drawPixmap(dx, dy, scaled)
+        else:
+            # 截图文件缺失时按当前卡片宽度动态省略显示 LaTeX
+            mono_font = QFont("Consolas", 9)
+            painter.setFont(mono_font)
+            painter.setPen(QColor("#475569"))
+            fm = QFontMetrics(mono_font)
+            single = rec.latex.replace("\n", " ")
+            elided = fm.elidedText(single, Qt.TextElideMode.ElideRight, max(20, thumb_box.width() - 12))
+            painter.drawText(
+                thumb_box.adjusted(6, 0, -6, 0),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                elided,
+            )
+
+        # 下半区：时间 + 模式徽章 + 耗时
+        meta_rect = QRect(
+            card_rect.left() + 8,
+            card_rect.bottom() - 22,
+            max(40, card_rect.width() - 16),
+            18,
+        )
+        meta_font = QFont(option.font)
+        meta_font.setPointSize(8)
+        painter.setFont(meta_font)
+        fm_meta = QFontMetrics(meta_font)
+
+        is_online = rec.device.startswith("online:")
+        badge_text = "在线" if is_online else "离线"
+        ms_text = f"{rec.elapsed_ms}ms"
+        ms_w = fm_meta.horizontalAdvance(ms_text)
+        badge_w = fm_meta.horizontalAdvance(badge_text) + 12
+
+        # 右侧耗时
+        ms_rect = QRect(meta_rect.right() - ms_w, meta_rect.top(), ms_w, meta_rect.height())
+        painter.setPen(QColor("#64748b"))
+        painter.drawText(ms_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, ms_text)
+
+        # 右侧模式徽章
+        badge_rect = QRect(
+            ms_rect.left() - badge_w - 6,
+            meta_rect.top() + 1,
+            badge_w,
+            meta_rect.height() - 2,
+        )
+        painter.setBrush(QColor("#dbeafe" if is_online else "#f1f5f9"))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(badge_rect, 4, 4)
+        painter.setPen(QColor("#1d4ed8" if is_online else "#475569"))
+        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_text)
+
+        # 左侧时间
+        time_max_w = max(20, badge_rect.left() - meta_rect.left() - 6)
+        time_text = fm_meta.elidedText(rec.created_at[5:16], Qt.TextElideMode.ElideRight, time_max_w)
+        painter.setPen(QColor("#64748b"))
+        painter.drawText(
+            QRect(meta_rect.left(), meta_rect.top(), time_max_w, meta_rect.height()),
+            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+            time_text,
+        )
+
+        painter.restore()
 
 
 class _UpdateCheckWorker(QThread):
@@ -595,14 +775,22 @@ class UpdateDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
-    """设置弹窗：全局快捷键、导出格式、在线高精度 API 与本地路径。"""
+    """设置弹窗：全局快捷键、导出格式、在线高精度 API 预设与连通性测试。"""
 
-    def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        parent: QWidget | None = None,
+        *,
+        focus_api_key: bool = False,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"设置 · FormulaOCR v{__display_version__}")
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(560)
         self._config = config
         self._fetch_worker: _FetchModelsWorker | None = None
+        self._test_worker: _TestConnectionWorker | None = None
+        self._updating_preset = False
 
         form = QFormLayout(self)
         form.setSpacing(10)
@@ -631,13 +819,24 @@ class SettingsDialog(QDialog):
         form.addRow("", self.tray_check)
 
         online_sep = QLabel("在线高精度识别（OpenAI 视觉兼容接口，可选）", self)
-        online_sep.setStyleSheet("font-weight: 600; color: #1e293b; padding-top: 6px;")
+        online_sep.setStyleSheet("font-weight: 600; color: #0f172a; padding-top: 6px;")
         form.addRow(online_sep)
+
+        self.preset_combo = QComboBox(self)
+        for preset in ONLINE_API_PRESETS:
+            self.preset_combo.addItem(preset.label, preset.id)
+        matched_preset = detect_preset_id(config.online_base_url)
+        p_idx = self.preset_combo.findData(matched_preset)
+        if p_idx >= 0:
+            self.preset_combo.setCurrentIndex(p_idx)
+        self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
+        form.addRow("API 服务商预设：", self.preset_combo)
 
         self.online_url_edit = QLineEdit(config.online_base_url, self)
         self.online_url_edit.setPlaceholderText(
-            "例如：https://api.deepseek.com 或 https://dashscope.aliyuncs.com/compatible-mode/v1"
+            "例如：https://api.deepseek.com 或自定义 OpenAI 兼容接口地址"
         )
+        self.online_url_edit.textEdited.connect(self._on_url_manually_edited)
         form.addRow("API Base URL：", self.online_url_edit)
 
         key_row = QHBoxLayout()
@@ -660,7 +859,7 @@ class SettingsDialog(QDialog):
         self.online_model_combo = QComboBox(self)
         self.online_model_combo.setEditable(True)
         self.online_model_combo.lineEdit().setPlaceholderText(
-            "可留空自动识别，或点右侧「自动获取」（如 deepseek-flash）"
+            "推荐 deepseek-flash，可手填或点右侧「自动获取」"
         )
         if config.online_model:
             self.online_model_combo.addItem(config.online_model)
@@ -670,10 +869,26 @@ class SettingsDialog(QDialog):
         self.fetch_models_btn = QPushButton("自动获取", self)
         self.fetch_models_btn.clicked.connect(self._fetch_models)
         model_row.addWidget(self.fetch_models_btn)
+
+        self.test_conn_btn = QPushButton("测试连接", self)
+        self.test_conn_btn.clicked.connect(self._test_connection)
+        model_row.addWidget(self.test_conn_btn)
         form.addRow("视觉模型名称：", model_row)
 
+        timeout_row = QHBoxLayout()
+        timeout_row.setContentsMargins(0, 0, 0, 0)
+        self.timeout_spin = QSpinBox(self)
+        self.timeout_spin.setRange(5, 120)
+        self.timeout_spin.setValue(max(5, min(120, int(config.online_timeout))))
+        self.timeout_spin.setSuffix(" 秒")
+        timeout_row.addWidget(self.timeout_spin)
+        timeout_hint = QLabel("超时、欠费或接口报错时会自动回退本地离线模型", self)
+        timeout_hint.setStyleSheet("color: #64748b; font-size: 12px;")
+        timeout_row.addWidget(timeout_hint, 1)
+        form.addRow("在线请求超时：", timeout_row)
+
         self.model_fetch_hint = QLabel(
-            "支持 DeepSeek（deepseek-flash）、通义千问 Qwen-VL、智谱 GLM-4V、OpenAI 等；留空或点「自动获取」可自动拉取可用模型。",
+            "首选推荐 DeepSeek（deepseek-flash）；选预设后仍可自由改写地址和模型名，填完可点「测试连接」验证。",
             self,
         )
         self.model_fetch_hint.setStyleSheet("color: #64748b; font-size: 12px;")
@@ -717,6 +932,70 @@ class SettingsDialog(QDialog):
         buttons.accepted.connect(self._validate_and_accept)
         buttons.rejected.connect(self.reject)
         form.addRow(buttons)
+
+        if focus_api_key:
+            QTimer.singleShot(0, self.online_key_edit.setFocus)
+
+    def _on_preset_changed(self) -> None:
+        if self._updating_preset:
+            return
+        preset_id = self.preset_combo.currentData()
+        for preset in ONLINE_API_PRESETS:
+            if preset.id == preset_id:
+                if preset.base_url:
+                    self._updating_preset = True
+                    try:
+                        self.online_url_edit.setText(preset.base_url)
+                        if preset.default_model:
+                            self.online_model_combo.setCurrentText(preset.default_model)
+                    finally:
+                        self._updating_preset = False
+                break
+
+    def _on_url_manually_edited(self, text: str) -> None:
+        if self._updating_preset:
+            return
+        detected = detect_preset_id(text)
+        idx = self.preset_combo.findData(detected)
+        if idx >= 0 and idx != self.preset_combo.currentIndex():
+            self._updating_preset = True
+            try:
+                self.preset_combo.setCurrentIndex(idx)
+            finally:
+                self._updating_preset = False
+
+    def _test_connection(self) -> None:
+        base_url = self.online_url_edit.text().strip()
+        api_key = self.online_key_edit.text().strip()
+        model = self.online_model_combo.currentText().strip()
+        if not base_url or not api_key:
+            self.model_fetch_hint.setStyleSheet("color: #b91c1c; font-size: 12px;")
+            self.model_fetch_hint.setText("请先填写 API Base URL 和 API Key，再测试连接。")
+            return
+        if self._test_worker is not None and self._test_worker.isRunning():
+            return
+        self.test_conn_btn.setEnabled(False)
+        self.test_conn_btn.setText("测试中...")
+        self.model_fetch_hint.setStyleSheet("color: #2563eb; font-size: 12px;")
+        self.model_fetch_hint.setText("正在验证 API Key、余额与模型连通性...")
+        self._test_worker = _TestConnectionWorker(
+            base_url, api_key, model, timeout=min(self.timeout_spin.value(), 20)
+        )
+        self._test_worker.finished_ok.connect(self._on_test_conn_ok)
+        self._test_worker.failed.connect(self._on_test_conn_failed)
+        self._test_worker.start()
+
+    def _on_test_conn_ok(self, msg: str) -> None:
+        self.test_conn_btn.setEnabled(True)
+        self.test_conn_btn.setText("测试连接")
+        self.model_fetch_hint.setStyleSheet("color: #15803d; font-size: 12px;")
+        self.model_fetch_hint.setText(msg)
+
+    def _on_test_conn_failed(self, err: str) -> None:
+        self.test_conn_btn.setEnabled(True)
+        self.test_conn_btn.setText("测试连接")
+        self.model_fetch_hint.setStyleSheet("color: #b91c1c; font-size: 12px;")
+        self.model_fetch_hint.setText(f"测试失败：{err}")
 
     def _fetch_models(self) -> None:
         base_url = self.online_url_edit.text().strip()
@@ -773,10 +1052,12 @@ class SettingsDialog(QDialog):
 
     def reject(self) -> None:  # type: ignore[override]
         _retain_thread_until_finished(self._fetch_worker)
+        _retain_thread_until_finished(self._test_worker)
         super().reject()
 
     def accept(self) -> None:  # type: ignore[override]
         _retain_thread_until_finished(self._fetch_worker)
+        _retain_thread_until_finished(self._test_worker)
         super().accept()
 
     def build_config(self) -> AppConfig:
@@ -795,7 +1076,7 @@ class SettingsDialog(QDialog):
             online_base_url=self.online_url_edit.text().strip(),
             online_api_key=self.online_key_edit.text().strip(),
             online_model=model_text,
-            online_timeout=self._config.online_timeout,
+            online_timeout=self.timeout_spin.value(),
             auto_check_update=self.auto_update_check.isChecked(),
             github_mirror=self.github_mirror_edit.text().strip(),
             skipped_version=self._config.skipped_version,
@@ -840,9 +1121,9 @@ class MainWindow(QMainWindow):
 
         self._icon = create_app_icon()
         self.setWindowIcon(self._icon)
-        self.setWindowTitle(f"FormulaOCR v{__display_version__} · 本地公式识别")
-        self.resize(1120, 720)
-        self.setMinimumSize(860, 580)
+        self.setWindowTitle(f"FormulaOCR v{__display_version__} · 公式识别")
+        self.resize(1160, 740)
+        self.setMinimumSize(920, 600)
 
         self._capture_ctrl = MultiScreenCaptureController()
         self._capture_ctrl.captured.connect(self._on_screenshot_captured)
@@ -870,26 +1151,37 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(
             """
             QMainWindow, QDialog {
-                background: #f1f5f9;
+                background: #f4f6fa;
                 color: #0f172a;
             }
             QLabel, QCheckBox {
                 color: #1e293b;
             }
+            QFrame#card, QFrame#topCard {
+                background: #ffffff;
+                border: 1px solid #e2e8f0;
+                border-radius: 10px;
+            }
+            QFrame#alertBanner {
+                background: #fffbeb;
+                border: 1px solid #fcd34d;
+                border-radius: 8px;
+            }
             QSplitter::handle {
-                background: #e2e8f0;
+                background: transparent;
             }
             QSplitter::handle:horizontal {
-                width: 4px;
+                width: 8px;
             }
             QSplitter::handle:vertical {
-                height: 4px;
+                height: 8px;
             }
             QSplitter::handle:hover {
-                background: #94a3b8;
+                background: #cbd5e1;
+                border-radius: 3px;
             }
             QStatusBar {
-                background: #f1f5f9;
+                background: #ffffff;
                 color: #475569;
                 border-top: 1px solid #e2e8f0;
             }
@@ -897,6 +1189,12 @@ class MainWindow(QMainWindow):
                 background: #ffffff;
                 color: #0f172a;
                 border: 1px solid #cbd5e1;
+                border-radius: 6px;
+                padding: 4px;
+            }
+            QMenu::item {
+                padding: 6px 14px;
+                border-radius: 4px;
             }
             QMenu::item:selected {
                 background: #eff6ff;
@@ -905,40 +1203,88 @@ class MainWindow(QMainWindow):
             QPushButton {
                 background: #ffffff;
                 border: 1px solid #cbd5e1;
-                border-radius: 6px;
-                padding: 6px 12px;
-                color: #0f172a;
+                border-radius: 7px;
+                padding: 5px 11px;
+                color: #1e293b;
                 font-size: 13px;
             }
             QPushButton:hover {
                 background: #f8fafc;
                 border-color: #94a3b8;
             }
+            QPushButton:pressed {
+                background: #f1f5f9;
+            }
+            QPushButton:disabled {
+                color: #94a3b8;
+                background: #f8fafc;
+                border-color: #e2e8f0;
+            }
             QPushButton#primaryBtn {
                 background: #2563eb;
                 color: #ffffff;
-                border-color: #1d4ed8;
+                border: 1px solid #1d4ed8;
                 font-weight: 600;
+                padding: 6px 14px;
             }
             QPushButton#primaryBtn:hover {
                 background: #1d4ed8;
             }
-            QPlainTextEdit, QLineEdit, QListWidget {
+            QPushButton#ghostBtn {
+                background: #f8fafc;
+                border: 1px solid #e2e8f0;
+                color: #334155;
+                padding: 4px 10px;
+                font-size: 12px;
+            }
+            QPushButton#ghostBtn:hover {
+                background: #eff6ff;
+                border-color: #93c5fd;
+                color: #1d4ed8;
+            }
+            QPushButton#bannerBtn {
+                background: #ffffff;
+                border: 1px solid #f59e0b;
+                color: #92400e;
+                padding: 3px 9px;
+                font-size: 12px;
+                border-radius: 6px;
+            }
+            QPushButton#bannerBtn:hover {
+                background: #fef3c7;
+            }
+            QPlainTextEdit, QLineEdit, QSpinBox {
                 background: #ffffff;
                 border: 1px solid #cbd5e1;
-                border-radius: 6px;
+                border-radius: 7px;
+                padding: 5px 8px;
                 color: #0f172a;
+            }
+            QPlainTextEdit:focus, QLineEdit:focus, QSpinBox:focus {
+                border-color: #2563eb;
+            }
+            QListWidget#historyList {
+                background: #f8fafc;
+                border: 1px solid #e2e8f0;
+                border-radius: 8px;
+                outline: none;
+                padding: 2px;
             }
             QComboBox {
                 background: #ffffff;
                 border: 1px solid #cbd5e1;
-                border-radius: 6px;
+                border-radius: 7px;
                 padding: 5px 10px;
                 color: #0f172a;
+                font-size: 13px;
+            }
+            QComboBox:hover {
+                border-color: #94a3b8;
             }
             QComboBox QAbstractItemView {
                 background: #ffffff;
                 color: #0f172a;
+                border: 1px solid #cbd5e1;
                 selection-background-color: #eff6ff;
                 selection-color: #1d4ed8;
             }
@@ -951,16 +1297,19 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(12, 10, 12, 8)
         root.setSpacing(10)
 
-        # 顶部工具栏
-        top_bar = QHBoxLayout()
-        top_bar.setSpacing(8)
+        # 顶部工具栏卡片（紧凑排版，窄窗不裁字）
+        top_card = QFrame(self)
+        top_card.setObjectName("topCard")
+        top_bar = QHBoxLayout(top_card)
+        top_bar.setContentsMargins(10, 8, 10, 8)
+        top_bar.setSpacing(7)
 
         self.capture_btn = QPushButton(f"截图识别 ({self._config.hotkey})", self)
         self.capture_btn.setObjectName("primaryBtn")
         self.capture_btn.clicked.connect(self.start_screenshot)
         top_bar.addWidget(self.capture_btn)
 
-        self.paste_btn = QPushButton("粘贴图片 (Ctrl+V)", self)
+        self.paste_btn = QPushButton("粘贴 (Ctrl+V)", self)
         self.paste_btn.clicked.connect(self.recognize_from_clipboard)
         top_bar.addWidget(self.paste_btn)
 
@@ -985,7 +1334,7 @@ class MainWindow(QMainWindow):
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         top_bar.addWidget(self.mode_combo)
 
-        self.strip_bold_check = QCheckBox("去除粗体", self)
+        self.strip_bold_check = QCheckBox("去粗体", self)
         self.strip_bold_check.setChecked(self._config.strip_bold)
         self.strip_bold_check.setToolTip("自动移除 \\mathbf / \\bf 等粗体标记（识别矩阵或向量时可取消）")
         self.strip_bold_check.toggled.connect(self._on_strip_bold_changed)
@@ -995,47 +1344,95 @@ class MainWindow(QMainWindow):
         self.history_toggle_btn.clicked.connect(self._toggle_history_panel)
         top_bar.addWidget(self.history_toggle_btn)
 
-        self.update_btn = QPushButton("检查更新", self)
+        self.update_btn = QPushButton("更新", self)
         self.update_btn.setToolTip("检查 GitHub Releases 最新版本并支持一键下载安装")
         self.update_btn.clicked.connect(lambda: self.check_updates(silent=False))
         top_bar.addWidget(self.update_btn)
 
         self.settings_btn = QPushButton("设置", self)
-        self.settings_btn.clicked.connect(self.open_settings)
+        self.settings_btn.clicked.connect(lambda: self.open_settings(focus_api_key=False))
         top_bar.addWidget(self.settings_btn)
 
-        root.addLayout(top_bar)
+        root.addWidget(top_card)
 
-        # 主分割区：左侧历史 + 右侧主工作区
+        # 在线识别故障/回退非阻塞提示横幅（默认隐藏）
+        self.alert_banner = QFrame(self)
+        self.alert_banner.setObjectName("alertBanner")
+        self.alert_banner.setVisible(False)
+        ab_layout = QHBoxLayout(self.alert_banner)
+        ab_layout.setContentsMargins(12, 7, 10, 7)
+        ab_layout.setSpacing(8)
+        self.alert_label = QLabel("", self)
+        self.alert_label.setWordWrap(True)
+        self.alert_label.setStyleSheet("color: #92400e; font-size: 12.5px;")
+        ab_layout.addWidget(self.alert_label, 1)
+
+        alert_cfg_btn = QPushButton("检查 API 设置", self)
+        alert_cfg_btn.setObjectName("bannerBtn")
+        alert_cfg_btn.clicked.connect(lambda: self.open_settings(focus_api_key=True))
+        ab_layout.addWidget(alert_cfg_btn)
+
+        alert_local_btn = QPushButton("切回本地离线", self)
+        alert_local_btn.setObjectName("bannerBtn")
+        alert_local_btn.clicked.connect(self._switch_to_local_mode)
+        ab_layout.addWidget(alert_local_btn)
+
+        alert_close_btn = QPushButton("×", self)
+        alert_close_btn.setFixedSize(24, 24)
+        alert_close_btn.setStyleSheet(
+            "QPushButton { border: none; background: transparent; color: #92400e; font-size: 15px; font-weight: 700; padding: 0; }"
+            "QPushButton:hover { background: #fde68a; border-radius: 4px; }"
+        )
+        alert_close_btn.clicked.connect(lambda: self.alert_banner.setVisible(False))
+        ab_layout.addWidget(alert_close_btn)
+        root.addWidget(self.alert_banner)
+
+        # 主分割区：左侧历史卡片 + 右侧主工作区
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal, self)
         root.addWidget(self.main_splitter, 1)
 
-        # 左侧历史面板
+        # 左侧历史面板（宽度自由拖动，搜索框与缩略图卡片自动跟随宽度）
         self.history_panel = QFrame(self)
-        self.history_panel.setMinimumWidth(220)
-        self.history_panel.setMaximumWidth(360)
+        self.history_panel.setObjectName("card")
+        self.history_panel.setMinimumWidth(235)
+        self.history_panel.setMaximumWidth(480)
         h_layout = QVBoxLayout(self.history_panel)
-        h_layout.setContentsMargins(0, 0, 4, 0)
-        h_layout.setSpacing(6)
+        h_layout.setContentsMargins(10, 10, 10, 10)
+        h_layout.setSpacing(8)
 
         h_head = QHBoxLayout()
         h_title = QLabel("识别历史", self)
-        h_title.setStyleSheet("font-weight: 600; color: #1e293b; font-size: 13px;")
+        h_title.setStyleSheet("font-weight: 600; color: #0f172a; font-size: 13.5px;")
         h_head.addWidget(h_title)
+        self.history_count_label = QLabel("0", self)
+        self.history_count_label.setStyleSheet(
+            "background: #f1f5f9; color: #475569; border-radius: 9px; padding: 1px 7px; font-size: 11px;"
+        )
+        h_head.addWidget(self.history_count_label)
         h_head.addStretch(1)
         clear_btn = QPushButton("清空", self)
-        clear_btn.setFixedHeight(26)
+        clear_btn.setObjectName("ghostBtn")
+        clear_btn.setFixedHeight(25)
         clear_btn.clicked.connect(self._clear_history)
         h_head.addWidget(clear_btn)
         h_layout.addLayout(h_head)
 
         self.history_search = QLineEdit(self)
-        self.history_search.setPlaceholderText("搜索 LaTeX 关键词...")
+        self.history_search.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.history_search.setClearButtonEnabled(True)
+        self.history_search.setPlaceholderText("搜索公式 LaTeX 关键词...")
         self.history_search.textChanged.connect(self._reload_history)
         h_layout.addWidget(self.history_search)
 
         self.history_list = QListWidget(self)
+        self.history_list.setObjectName("historyList")
+        self.history_list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.history_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.history_list.setUniformItemSizes(True)
+        self.history_list.setMouseTracking(True)
         self.history_list.setSpacing(2)
+        self._history_delegate = HistoryItemDelegate(self.history_list)
+        self.history_list.setItemDelegate(self._history_delegate)
         self.history_list.itemClicked.connect(self._on_history_selected)
         self.history_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.history_list.customContextMenuRequested.connect(self._show_history_menu)
@@ -1043,21 +1440,22 @@ class MainWindow(QMainWindow):
 
         self.main_splitter.addWidget(self.history_panel)
 
-        # 右侧工作区：上方原图 + 中间预览 + 下方 LaTeX 源码与导出
+        # 右侧工作区：三段独立白底圆角卡片
         work_splitter = QSplitter(Qt.Orientation.Vertical, self)
         self.main_splitter.addWidget(work_splitter)
         self.main_splitter.setStretchFactor(0, 0)
         self.main_splitter.setStretchFactor(1, 1)
-        self.main_splitter.setSizes([250, 840])
+        self.main_splitter.setSizes([275, 860])
 
-        # 1. 原图区
-        img_box = QWidget(self)
+        # 1. 原图卡片
+        img_box = QFrame(self)
+        img_box.setObjectName("card")
         img_layout = QVBoxLayout(img_box)
-        img_layout.setContentsMargins(4, 0, 0, 4)
-        img_layout.setSpacing(4)
+        img_layout.setContentsMargins(12, 10, 12, 10)
+        img_layout.setSpacing(6)
         img_head = QHBoxLayout()
         lbl_img = QLabel("输入公式原图", self)
-        lbl_img.setStyleSheet("font-weight: 600; color: #1e293b; font-size: 13px;")
+        lbl_img.setStyleSheet("font-weight: 600; color: #0f172a; font-size: 13.5px;")
         img_head.addWidget(lbl_img)
         img_head.addStretch(1)
         self.meta_label = QLabel("", self)
@@ -1070,14 +1468,15 @@ class MainWindow(QMainWindow):
         img_layout.addWidget(self.image_view, 1)
         work_splitter.addWidget(img_box)
 
-        # 2. KaTeX 渲染预览区
-        preview_box = QWidget(self)
+        # 2. KaTeX 渲染预览卡片
+        preview_box = QFrame(self)
+        preview_box.setObjectName("card")
         preview_layout = QVBoxLayout(preview_box)
-        preview_layout.setContentsMargins(4, 4, 0, 4)
-        preview_layout.setSpacing(4)
+        preview_layout.setContentsMargins(12, 10, 12, 10)
+        preview_layout.setSpacing(6)
         p_head = QHBoxLayout()
         lbl_prev = QLabel("实时公式渲染预览（离线 KaTeX）", self)
-        lbl_prev.setStyleSheet("font-weight: 600; color: #1e293b; font-size: 13px;")
+        lbl_prev.setStyleSheet("font-weight: 600; color: #0f172a; font-size: 13.5px;")
         p_head.addWidget(lbl_prev)
         p_head.addStretch(1)
         self.display_mode_check = QCheckBox("行间显示模式", self)
@@ -1088,7 +1487,7 @@ class MainWindow(QMainWindow):
 
         preview_frame = QFrame(self)
         preview_frame.setStyleSheet(
-            "QFrame { border: 1px solid #cbd5e1; border-radius: 8px; background: #ffffff; }"
+            "QFrame { border: 1px solid #e2e8f0; border-radius: 8px; background: #ffffff; }"
         )
         pf_layout = QVBoxLayout(preview_frame)
         pf_layout.setContentsMargins(2, 2, 2, 2)
@@ -1097,18 +1496,20 @@ class MainWindow(QMainWindow):
         preview_layout.addWidget(preview_frame, 1)
         work_splitter.addWidget(preview_box)
 
-        # 3. LaTeX 源码与复制区
-        editor_box = QWidget(self)
+        # 3. LaTeX 源码与导出卡片
+        editor_box = QFrame(self)
+        editor_box.setObjectName("card")
         editor_layout = QVBoxLayout(editor_box)
-        editor_layout.setContentsMargins(4, 4, 0, 0)
-        editor_layout.setSpacing(6)
+        editor_layout.setContentsMargins(12, 10, 12, 10)
+        editor_layout.setSpacing(8)
 
         e_head = QHBoxLayout()
         lbl_edit = QLabel("LaTeX 代码（可直接修改纠错）", self)
-        lbl_edit.setStyleSheet("font-weight: 600; color: #1e293b; font-size: 13px;")
+        lbl_edit.setStyleSheet("font-weight: 600; color: #0f172a; font-size: 13.5px;")
         e_head.addWidget(lbl_edit)
         e_head.addStretch(1)
         self.save_edit_btn = QPushButton("保存修改到历史", self)
+        self.save_edit_btn.setObjectName("ghostBtn")
         self.save_edit_btn.setFixedHeight(26)
         self.save_edit_btn.setEnabled(False)
         self.save_edit_btn.clicked.connect(self._save_current_edit)
@@ -1122,7 +1523,7 @@ class MainWindow(QMainWindow):
         editor_layout.addWidget(self.latex_edit, 1)
 
         export_bar = QHBoxLayout()
-        export_bar.setSpacing(8)
+        export_bar.setSpacing(6)
         for text, mode in (
             ("复制纯 LaTeX", "raw"),
             ("复制 $...$", "inline"),
@@ -1130,6 +1531,7 @@ class MainWindow(QMainWindow):
             ("复制 equation", "equation"),
         ):
             btn = QPushButton(text, self)
+            btn.setObjectName("ghostBtn")
             btn.clicked.connect(lambda _checked=False, m=mode: self.copy_current_latex(m))
             export_bar.addWidget(btn)
 
@@ -1148,7 +1550,7 @@ class MainWindow(QMainWindow):
         editor_layout.addLayout(export_bar)
 
         work_splitter.addWidget(editor_box)
-        work_splitter.setSizes([185, 225, 210])
+        work_splitter.setSizes([190, 230, 220])
 
         # 状态栏
         self.status_bar = QStatusBar(self)
@@ -1275,15 +1677,60 @@ class MainWindow(QMainWindow):
         self._config.auto_copy_format = fmt
         self._config.save()
 
+    def _switch_to_local_mode(self) -> None:
+        self.mode_combo.blockSignals(True)
+        idx = self.mode_combo.findData("local")
+        if idx >= 0:
+            self.mode_combo.setCurrentIndex(idx)
+        self.mode_combo.blockSignals(False)
+        self._config.ocr_mode = "local"
+        self._config.save()
+        self.alert_banner.setVisible(False)
+        self.status_bar.showMessage("已切换回本地离线模式", 3000)
+
+    def _show_online_alert(self, message: str) -> None:
+        self.alert_label.setText(message)
+        self.alert_banner.setVisible(True)
+
     def _on_mode_changed(self) -> None:
         mode: OcrMode = self.mode_combo.currentData()
+        if mode == "online" and not self._config.online_api_key.strip():
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Information)
+            box.setWindowTitle("尚未配置在线高精度 API")
+            box.setText("使用「在线高精度」模式需要先填写 API Key。")
+            box.setInformativeText(
+                "默认首选推荐 DeepSeek（deepseek-flash），也支持通义千问、智谱、OpenAI 或自定义兼容接口。\n\n是否现在打开「设置」进行配置？"
+            )
+            btn_cfg = box.addButton("去设置配置", QMessageBox.ButtonRole.AcceptRole)
+            box.addButton("暂用本地离线", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+
+            if box.clickedButton() == btn_cfg:
+                self.open_settings(focus_api_key=True)
+                if self._config.online_api_key.strip():
+                    self._config.ocr_mode = "online"
+                    self._config.save()
+                    self.alert_banner.setVisible(False)
+                    self.status_bar.showMessage(
+                        f"已切换在线高精度模式（{self._config.online_model or '自动识别'}）",
+                        4000,
+                    )
+                    return
+
+            # 用户未填写 Key，自动恢复到本地离线，避免界面显示误导
+            self._switch_to_local_mode()
+            return
+
         self._config.ocr_mode = mode
         self._config.save()
-        if mode == "online" and not self._config.online_api_key.strip():
-            self.status_bar.showMessage("已切换在线模式：请先点右上角「设置」填写 API Key，未配置时将自动回退本地离线", 6000)
-        elif mode == "online":
-            self.status_bar.showMessage(f"已切换在线高精度模式（{self._config.online_model}）", 4000)
+        if mode == "online":
+            self.alert_banner.setVisible(False)
+            self.status_bar.showMessage(
+                f"已切换在线高精度模式（{self._config.online_model or '自动识别'}）", 4000
+            )
         else:
+            self.alert_banner.setVisible(False)
             self.status_bar.showMessage("已切换本地离线模式", 3000)
 
     def _on_strip_bold_changed(self, checked: bool) -> None:
@@ -1495,8 +1942,11 @@ class MainWindow(QMainWindow):
         self.meta_label.setText(f"{tag} · {result.elapsed_ms} ms{inv_tip}")
 
         if fallback_note:
+            self._show_online_alert(fallback_note)
             self.status_bar.showMessage(f"{fallback_note}{copied_suffix}{history_err}", 7000)
         else:
+            if result.device.startswith("online:"):
+                self.alert_banner.setVisible(False)
             self.status_bar.showMessage(
                 f"识别完成（{result.elapsed_ms} ms）{copied_suffix}{history_err}", 5000
             )
@@ -1555,12 +2005,12 @@ class MainWindow(QMainWindow):
         keyword = self.history_search.text() if hasattr(self, "history_search") else ""
         records = self._store.list_records(limit=120, keyword=keyword)
         self.history_list.clear()
+        if hasattr(self, "history_count_label"):
+            self.history_count_label.setText(str(len(records)))
         for rec in records:
-            preview_line = rec.latex.replace("\n", " ")
-            if len(preview_line) > 42:
-                preview_line = preview_line[:42] + "..."
-            item = QListWidgetItem(f"{rec.created_at[5:16]}  ({rec.elapsed_ms}ms)\n{preview_line}")
+            item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, rec)
+            item.setToolTip(f"{rec.created_at} · {rec.device} ({rec.elapsed_ms}ms)\n{rec.latex}")
             self.history_list.addItem(item)
             if select_id is not None and rec.id == select_id:
                 self.history_list.setCurrentItem(item)
@@ -1626,12 +2076,13 @@ class MainWindow(QMainWindow):
         )
         if reply == QMessageBox.StandardButton.Yes:
             self._store.clear()
+            self._history_delegate.clear_cache()
             self._current_record_id = None
             self._reload_history()
             self.status_bar.showMessage("已清空历史记录", 3000)
 
-    def open_settings(self) -> None:
-        dlg = SettingsDialog(self._config, self)
+    def open_settings(self, focus_api_key: bool = False) -> None:
+        dlg = SettingsDialog(self._config, self, focus_api_key=focus_api_key)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
 
@@ -1639,6 +2090,9 @@ class MainWindow(QMainWindow):
         hotkey_changed = new_cfg.hotkey != self._config.hotkey
         self._config = new_cfg
         self._config.save()
+
+        if new_cfg.online_api_key.strip():
+            self.alert_banner.setVisible(False)
 
         # 同步界面下拉框与开关
         self.auto_copy_combo.blockSignals(True)
@@ -1686,7 +2140,7 @@ class MainWindow(QMainWindow):
         if self._shutting_down:
             return
         self.update_btn.setEnabled(True)
-        self.update_btn.setText("检查更新")
+        self.update_btn.setText("更新")
         silent = self._update_check_silent
 
         if not result.has_update or result.latest is None:
@@ -1723,7 +2177,7 @@ class MainWindow(QMainWindow):
 
     def _on_update_check_failed(self, err: str) -> None:
         self.update_btn.setEnabled(True)
-        self.update_btn.setText("检查更新")
+        self.update_btn.setText("更新")
         if self._update_check_silent:
             return
         self.status_bar.showMessage(f"检查更新失败：{err}", 6000)

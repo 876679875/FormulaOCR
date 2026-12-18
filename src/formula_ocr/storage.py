@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import uuid
@@ -45,11 +46,48 @@ def get_resource_roots() -> list[Path]:
     return roots
 
 
+def _migrate_legacy_data_if_needed(src_dir: Path, dst_dir: Path) -> None:
+    """将旧版安装目录下的 data/ 一次性平滑复制到用户数据目录（不覆写已有文件、不删除源文件）。"""
+    if not src_dir.is_dir() or src_dir.resolve() == dst_dir.resolve():
+        return
+    if (dst_dir / "config.json").exists() or (dst_dir / "history.db").exists():
+        return
+    if not ((src_dir / "config.json").exists() or (src_dir / "history.db").exists()):
+        return
+    try:
+        for item in src_dir.iterdir():
+            if item.name == "webview2":
+                continue
+            target = dst_dir / item.name
+            if item.is_dir():
+                shutil.copytree(item, target, dirs_exist_ok=True)
+            elif not target.exists():
+                shutil.copy2(item, target)
+    except OSError:
+        pass
+
+
 def get_default_data_dir() -> Path:
-    """返回应用本地数据目录（进程内首次探测后缓存，避免运行期间目录漂移）。"""
+    """返回应用本地数据目录（进程内首次探测后缓存，避免运行期间目录漂移）。
+
+    打包安装版固定存放在 %LOCALAPPDATA%\\FormulaOCR，适配 C:\\Program Files\\FormulaOCR
+    只读安装目录并防止管理员/普通用户数据分裂；开发源码模式仍使用项目内 data/ 目录。
+    """
     global _CACHED_DATA_DIR
     if _CACHED_DATA_DIR is not None:
         return _CACHED_DATA_DIR
+
+    if getattr(sys, "frozen", False):
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        user_dir = (
+            Path(local_app_data) / "FormulaOCR"
+            if local_app_data
+            else Path.home() / ".formula_ocr"
+        )
+        user_dir.mkdir(parents=True, exist_ok=True)
+        _migrate_legacy_data_if_needed(get_app_root_dir() / "data", user_dir)
+        _CACHED_DATA_DIR = user_dir
+        return user_dir
 
     base = get_app_root_dir() / "data"
     try:
@@ -117,9 +155,9 @@ class AppConfig:
     model_dir: str = ""
     ocr_mode: OcrMode = "local"
     strip_bold: bool = True
-    online_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    online_base_url: str = "https://api.deepseek.com"
     online_api_key: str = ""
-    online_model: str = "qwen-vl-max-latest"
+    online_model: str = "deepseek-flash"
     online_timeout: int = 25
     auto_check_update: bool = True
     github_mirror: str = ""

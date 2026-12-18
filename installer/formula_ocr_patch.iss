@@ -1,8 +1,8 @@
 ; FormulaOCR 轻量增量更新安装包脚本（Inno Setup 6）
-; 仅更新 FormulaOCR.exe（约 7~8 MB），安装前强制校验目标目录已存在有效的完整安装。
+; 与完整包一致使用管理员权限，默认自动定位已安装的 C:\Program Files\FormulaOCR 并覆盖 FormulaOCR.exe。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.4.1"
+  #define MyAppVersion "1.5.0"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "..\dist\FormulaOCR"
@@ -27,7 +27,7 @@ DisableReadyPage=yes
 DisableFinishedPage=yes
 CreateUninstallRegKey=no
 Uninstallable=no
-PrivilegesRequired=lowest
+PrivilegesRequired=admin
 OutputDir={#OutputDir}
 OutputBaseFilename=FormulaOCR-v{#MyAppVersion}-Update
 SetupIconFile=..\assets\app.ico

@@ -641,6 +641,58 @@ def test_webview2_preview_self_contained_katex_html() -> None:
     assert "url(fonts/" not in html
 
 
+def test_online_presets_and_error_classification(monkeypatch) -> None:
+    import requests
+    from formula_ocr.online_ocr import (
+        ONLINE_API_PRESETS,
+        OnlineOCRError,
+        classify_http_error,
+        classify_request_exception,
+        detect_preset_id,
+        test_online_connection,
+    )
+
+    # 默认首选 DeepSeek deepseek-flash
+    default_cfg = AppConfig()
+    assert default_cfg.online_base_url == "https://api.deepseek.com"
+    assert default_cfg.online_model == "deepseek-flash"
+    assert ONLINE_API_PRESETS[0].id == "deepseek"
+    assert ONLINE_API_PRESETS[0].default_model == "deepseek-flash"
+    assert detect_preset_id("https://api.deepseek.com") == "deepseek"
+    assert detect_preset_id("https://dashscope.aliyuncs.com/compatible-mode/v1") == "dashscope"
+    assert detect_preset_id("https://my-proxy.local/v1") == "custom"
+
+    # 各类 HTTP 与网络错误精准中文分类
+    assert classify_http_error(401, '{"error":{"code":"invalid_api_key"}}').category == "auth"
+    assert "余额不足" in classify_http_error(402, '{"error":{"message":"Insufficient Balance"}}').user_message
+    assert classify_http_error(403, "forbidden").category == "permission"
+    assert classify_http_error(404, '{"error":{"code":"model_not_found"}}').category == "not_found"
+    assert classify_http_error(429, "rate limit").category == "rate_limit"
+    assert classify_http_error(503, "unavailable").category == "server"
+    assert classify_request_exception(requests.ReadTimeout("timed out"), 25).category == "timeout"
+    assert classify_request_exception(requests.ConnectionError("refused"), 25).category == "network"
+
+    # test_online_connection 成功与欠费拦截
+    class OkResp:
+        status_code = 200
+        text = '{"choices":[{"message":{"content":"1"}}]}'
+        reason = "OK"
+
+    monkeypatch.setattr("requests.post", lambda *a, **kw: OkResp())
+    ok_msg = test_online_connection("https://api.deepseek.com", "sk-test", "deepseek-flash")
+    assert "连接成功" in ok_msg
+
+    class QuotaResp:
+        status_code = 402
+        text = '{"error":{"message":"Insufficient Balance"}}'
+        reason = "Payment Required"
+
+    monkeypatch.setattr("requests.post", lambda *a, **kw: QuotaResp())
+    with pytest.raises(OnlineOCRError) as exc_info:
+        test_online_connection("https://api.deepseek.com", "sk-test", "deepseek-flash")
+    assert exc_info.value.category == "quota"
+
+
 def compute_sha256_bytes(data: bytes) -> str:
     import hashlib
 

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import re
 import time
+from dataclasses import dataclass
+from typing import Literal
 
 import requests
 from PIL import Image
@@ -16,6 +19,242 @@ from .ocr_engine import (
     post_process_latex,
     preprocess_formula_image,
 )
+
+OnlineErrorCategory = Literal[
+    "config",
+    "auth",
+    "quota",
+    "permission",
+    "not_found",
+    "rate_limit",
+    "timeout",
+    "network",
+    "server",
+    "response",
+]
+
+
+@dataclass(frozen=True)
+class ApiProviderPreset:
+    id: str
+    label: str
+    base_url: str
+    default_model: str
+
+
+# 常见 OpenAI 视觉兼容服务商预设（DeepSeek deepseek-flash 作为首选默认）
+ONLINE_API_PRESETS: tuple[ApiProviderPreset, ...] = (
+    ApiProviderPreset(
+        id="deepseek",
+        label="DeepSeek（推荐首选）",
+        base_url="https://api.deepseek.com",
+        default_model="deepseek-flash",
+    ),
+    ApiProviderPreset(
+        id="dashscope",
+        label="阿里云百炼（通义千问）",
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        default_model="qwen-vl-max-latest",
+    ),
+    ApiProviderPreset(
+        id="bigmodel",
+        label="智谱 BigModel",
+        base_url="https://open.bigmodel.cn/api/paas/v4",
+        default_model="glm-4v-flash",
+    ),
+    ApiProviderPreset(
+        id="siliconflow",
+        label="硅基流动 SiliconFlow",
+        base_url="https://api.siliconflow.cn/v1",
+        default_model="Qwen/Qwen2.5-VL-72B-Instruct",
+    ),
+    ApiProviderPreset(
+        id="openai",
+        label="OpenAI 官方",
+        base_url="https://api.openai.com/v1",
+        default_model="gpt-4o-mini",
+    ),
+    ApiProviderPreset(
+        id="openrouter",
+        label="OpenRouter",
+        base_url="https://openrouter.ai/api/v1",
+        default_model="openai/gpt-4o-mini",
+    ),
+    ApiProviderPreset(
+        id="custom",
+        label="自定义 OpenAI 兼容接口",
+        base_url="",
+        default_model="",
+    ),
+)
+
+
+class OnlineOCRError(RuntimeError):
+    """结构化在线识别错误，提供面向用户的明确中文故障原因与原始技术细节。"""
+
+    def __init__(
+        self,
+        category: OnlineErrorCategory,
+        user_message: str,
+        detail: str = "",
+        status_code: int | None = None,
+    ) -> None:
+        self.category = category
+        self.user_message = user_message
+        self.detail = detail
+        self.status_code = status_code
+        super().__init__(user_message)
+
+
+def detect_preset_id(base_url: str) -> str:
+    """根据当前 Base URL 匹配对应的服务商预设 ID，未匹配则返回 'custom'。"""
+    clean = (base_url or "").strip().rstrip("/").lower()
+    if not clean:
+        return "custom"
+    for preset in ONLINE_API_PRESETS:
+        if preset.base_url and clean == preset.base_url.rstrip("/").lower():
+            return preset.id
+    if "deepseek.com" in clean:
+        return "deepseek"
+    if "dashscope.aliyuncs.com" in clean:
+        return "dashscope"
+    if "bigmodel.cn" in clean:
+        return "bigmodel"
+    if "siliconflow" in clean:
+        return "siliconflow"
+    if "openai.com" in clean:
+        return "openai"
+    if "openrouter.ai" in clean:
+        return "openrouter"
+    return "custom"
+
+
+def _extract_error_message(body_text: str) -> str:
+    raw = (body_text or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                parts = [
+                    str(err.get("code") or "").strip(),
+                    str(err.get("message") or "").strip(),
+                ]
+                msg = " - ".join(p for p in parts if p)
+                if msg:
+                    return msg[:220]
+            msg = str(parsed.get("message") or parsed.get("detail") or "").strip()
+            if msg:
+                return msg[:220]
+    except Exception:
+        pass
+    return raw[:220]
+
+
+def classify_http_error(status_code: int, body_text: str, reason: str = "") -> OnlineOCRError:
+    """将 HTTP 状态码和接口报错体映射为清晰的中文诊断建议。"""
+    detail = _extract_error_message(body_text) or reason or f"HTTP {status_code}"
+    low = detail.lower()
+
+    quota_tokens = (
+        "insufficient_balance",
+        "insufficient_quota",
+        "insufficient balance",
+        "insufficient quota",
+        "balance",
+        "arrears",
+        "overdue",
+        "billing",
+        "credit",
+        "余额不足",
+        "欠费",
+        "额度不足",
+    )
+    if status_code == 402 or any(tok in low for tok in quota_tokens):
+        return OnlineOCRError(
+            "quota",
+            "API 账户余额不足或已欠费，请前往服务商后台充值后再使用在线模式。",
+            detail=detail,
+            status_code=status_code,
+        )
+
+    if status_code == 401 or any(
+        tok in low for tok in ("invalid_api_key", "incorrect api key", "unauthorized", "authentication")
+    ):
+        return OnlineOCRError(
+            "auth",
+            "API Key 无效或格式有误，请在「设置」中重新检查 API Key。",
+            detail=detail,
+            status_code=status_code,
+        )
+
+    if status_code == 403:
+        return OnlineOCRError(
+            "permission",
+            "无权访问该模型或接口（HTTP 403），请确认账号权限或模型已开通。",
+            detail=detail,
+            status_code=status_code,
+        )
+
+    if status_code == 404 or any(
+        tok in low for tok in ("model_not_found", "does not exist", "not found", "invalid model")
+    ):
+        return OnlineOCRError(
+            "not_found",
+            "模型名称或 API Base URL 不正确（HTTP 404），请在「设置」中核对地址或点击「自动获取」。",
+            detail=detail,
+            status_code=status_code,
+        )
+
+    if status_code == 429 or "rate_limit" in low or "rate limit" in low:
+        return OnlineOCRError(
+            "rate_limit",
+            "API 请求频率超限或当前配额受限（HTTP 429），请稍后再试。",
+            detail=detail,
+            status_code=status_code,
+        )
+
+    if status_code >= 500:
+        return OnlineOCRError(
+            "server",
+            f"API 服务商暂时异常（HTTP {status_code}），请稍后重试。",
+            detail=detail,
+            status_code=status_code,
+        )
+
+    return OnlineOCRError(
+        "response",
+        f"在线接口返回错误（HTTP {status_code}）：{detail}",
+        detail=detail,
+        status_code=status_code,
+    )
+
+
+def classify_request_exception(exc: Exception, timeout: int) -> OnlineOCRError:
+    """将 requests 网络/超时异常转换为易懂的中文提示。"""
+    if isinstance(exc, OnlineOCRError):
+        return exc
+    if isinstance(exc, requests.Timeout):
+        return OnlineOCRError(
+            "timeout",
+            f"在线接口请求超时（当前超时 {timeout} 秒），请检查网络/代理或在「设置」中调大超时时间。",
+            detail=str(exc),
+        )
+    if isinstance(exc, requests.exceptions.SSLError):
+        return OnlineOCRError(
+            "network",
+            "HTTPS 证书校验失败，请检查代理软件或 API Base URL 是否正确。",
+            detail=str(exc),
+        )
+    if isinstance(exc, requests.exceptions.ConnectionError):
+        return OnlineOCRError(
+            "network",
+            "无法连接到 API 服务器，请检查网络连接、代理或 API Base URL。",
+            detail=str(exc),
+        )
+    return OnlineOCRError("network", f"在线请求异常：{exc}", detail=str(exc))
 
 _SYSTEM_PROMPT = (
     "你是一个高精度数学公式 OCR 引擎。"
@@ -88,9 +327,57 @@ def infer_default_model(base_url: str) -> str:
         return "Qwen/Qwen2.5-VL-72B-Instruct"
     if "openai.com" in low:
         return "gpt-4o-mini"
+    if "openrouter.ai" in low:
+        return "openai/gpt-4o-mini"
     if "generativelanguage.googleapis.com" in low:
         return "gemini-2.5-flash"
     return ""
+
+
+def test_online_connection(
+    base_url: str,
+    api_key: str,
+    model: str = "",
+    timeout: int = 15,
+) -> str:
+    """发起一次极简校验请求，同时验证 Key、余额、模型名称与网络延迟。"""
+    clean_url = (base_url or "").strip().rstrip("/")
+    clean_key = (api_key or "").strip()
+    if not clean_url or not clean_key:
+        raise OnlineOCRError("config", "请先填写 API Base URL 和 API Key。")
+
+    target_model = (model or "").strip() or infer_default_model(clean_url)
+    if not target_model:
+        models = fetch_available_models(clean_url, clean_key, timeout=min(timeout, 12))
+        target_model = models[0]
+
+    endpoint = (
+        clean_url
+        if clean_url.endswith("/chat/completions")
+        else f"{clean_url}/chat/completions"
+    )
+    payload = {
+        "model": target_model,
+        "max_tokens": 1,
+        "temperature": 0.0,
+        "messages": [{"role": "user", "content": "1"}],
+    }
+    headers = {
+        "Authorization": f"Bearer {clean_key}",
+        "Content-Type": "application/json",
+    }
+
+    t0 = time.perf_counter()
+    try:
+        resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
+    except Exception as exc:
+        raise classify_request_exception(exc, timeout) from exc
+
+    elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+    if resp.status_code != 200:
+        raise classify_http_error(resp.status_code, resp.text, resp.reason)
+
+    return f"连接成功！模型 {target_model} 可正常调用（响应 {elapsed_ms} ms）"
 
 
 def _build_models_endpoints(base_url: str) -> list[str]:
@@ -120,7 +407,7 @@ def fetch_available_models(
         try:
             resp = requests.get(url, headers=headers, timeout=timeout)
             if resp.status_code != 200:
-                last_err = f"HTTP {resp.status_code}: {resp.text[:160].strip() or resp.reason}"
+                last_err = classify_http_error(resp.status_code, resp.text, resp.reason).user_message
                 continue
             payload = resp.json()
             items = payload.get("data") if isinstance(payload, dict) else payload
@@ -135,7 +422,7 @@ def fetch_available_models(
                     return ranked
             last_err = "接口返回模型列表为空"
         except Exception as exc:
-            last_err = str(exc)
+            last_err = classify_request_exception(exc, timeout).user_message
 
     raise RuntimeError(last_err or "未能获取到可用模型列表")
 
@@ -235,17 +522,19 @@ class OnlineFormulaOCR:
         }
 
         t0 = time.perf_counter()
-        resp = requests.post(
-            self._build_endpoint(),
-            headers=headers,
-            json=payload,
-            timeout=self.timeout,
-        )
+        try:
+            resp = requests.post(
+                self._build_endpoint(),
+                headers=headers,
+                json=payload,
+                timeout=self.timeout,
+            )
+        except Exception as exc:
+            raise classify_request_exception(exc, self.timeout) from exc
         elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
 
         if resp.status_code != 200:
-            snippet = resp.text[:200].strip()
-            raise RuntimeError(f"HTTP {resp.status_code}: {snippet or resp.reason}")
+            raise classify_http_error(resp.status_code, resp.text, resp.reason)
 
         data = resp.json()
         choices = data.get("choices") or []

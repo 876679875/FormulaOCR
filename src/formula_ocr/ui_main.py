@@ -365,7 +365,7 @@ class _TestConnectionWorker(QThread):
 
 
 class HistoryItemDelegate(QStyledItemDelegate):
-    """自定义历史记录缩略图卡片渲染器：直接显示公式原图缩略图，宽度随面板自适应。"""
+    """自定义历史记录缩略图卡片渲染器：高度与缩略图随面板宽度同步等比缩放。"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -387,9 +387,20 @@ class HistoryItemDelegate(QStyledItemDelegate):
         self._pixmap_cache[image_path] = pm
         return pm if not pm.isNull() else None
 
+    @staticmethod
+    def _calc_thumb_height(item_width: int) -> int:
+        # 随历史列表宽度动态放大缩略图高度（窄窗 50px，拉宽最高 112px）
+        usable_w = max(160, item_width - 22)
+        return max(50, min(112, int(usable_w * 0.25)))
+
     def sizeHint(self, option, index) -> QSize:  # type: ignore[override]
-        width = max(180, option.rect.width())
-        return QSize(width, 88)
+        view = option.widget
+        if view is not None and hasattr(view, "viewport") and view.viewport() is not None:
+            width = max(180, view.viewport().width() - 4)
+        else:
+            width = max(180, option.rect.width())
+        thumb_h = self._calc_thumb_height(width)
+        return QSize(width, thumb_h + 40)
 
     def paint(self, painter: QPainter, option, index) -> None:  # type: ignore[override]
         rec: HistoryRecord | None = index.data(Qt.ItemDataRole.UserRole)
@@ -422,12 +433,13 @@ class HistoryItemDelegate(QStyledItemDelegate):
         painter.setPen(QPen(border_color, border_width))
         painter.drawRoundedRect(card_rect, 8, 8)
 
-        # 上半区：白色公式原图缩略图框
+        # 上半区：白色公式原图缩略图框（高度随面板宽度自适应放大）
+        thumb_h = max(44, card_rect.height() - 34)
         thumb_box = QRect(
             card_rect.left() + 8,
             card_rect.top() + 7,
             max(40, card_rect.width() - 16),
-            48,
+            thumb_h,
         )
         painter.setBrush(QColor("#ffffff"))
         painter.setPen(QPen(QColor("#f1f5f9"), 1.0))
@@ -436,8 +448,10 @@ class HistoryItemDelegate(QStyledItemDelegate):
         pm = self._get_pixmap(rec.image_path)
         if pm is not None and not pm.isNull():
             inner_rect = thumb_box.adjusted(4, 3, -4, -3)
+            max_w = min(inner_rect.width(), max(1, pm.width() * 2))
+            max_h = min(inner_rect.height(), max(1, pm.height() * 2))
             scaled = pm.scaled(
-                inner_rect.size(),
+                QSize(max_w, max_h),
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
@@ -505,6 +519,14 @@ class HistoryItemDelegate(QStyledItemDelegate):
         )
 
         painter.restore()
+
+
+class HistoryListWidget(QListWidget):
+    """宽度变化时实时重新布局缩略图卡片，让公式图片随拖拽等比放大。"""
+
+    def resizeEvent(self, event) -> None:  # type: ignore[override]
+        super().resizeEvent(event)
+        self.scheduleDelayedItemsLayout()
 
 
 class _UpdateCheckWorker(QThread):
@@ -1426,11 +1448,11 @@ class MainWindow(QMainWindow):
         self.history_search.textChanged.connect(self._reload_history)
         h_layout.addWidget(self.history_search)
 
-        self.history_list = QListWidget(self)
+        self.history_list = HistoryListWidget(self)
         self.history_list.setObjectName("historyList")
         self.history_list.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.history_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.history_list.setUniformItemSizes(True)
+        self.history_list.setUniformItemSizes(False)
         self.history_list.setMouseTracking(True)
         self.history_list.setSpacing(2)
         self._history_delegate = HistoryItemDelegate(self.history_list)

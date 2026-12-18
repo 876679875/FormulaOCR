@@ -30,7 +30,7 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}/issues
 AppUpdatesURL={#MyAppURL}/releases
-DefaultDirName={autopf}\{#MyAppName}
+DefaultDirName={code:GetDefaultDir}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
@@ -38,8 +38,8 @@ OutputDir={#OutputDir}
 OutputBaseFilename=FormulaOCR-v{#MyAppVersion}-Setup
 SetupIconFile=..\assets\app.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
-Compression=lzma2/ultra64
-SolidCompression=yes
+Compression=lzma2/normal
+SolidCompression=no
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -71,6 +71,23 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
 
 [Code]
+function GetDefaultDir(Param: String): String;
+var
+  UninstallKey, OldLocation: String;
+begin
+  Result := ExpandConstant('{autopf}\{#MyAppName}');
+  UninstallKey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppId}_is1';
+  if not RegKeyExists(HKEY_LOCAL_MACHINE, UninstallKey) then
+  begin
+    if RegQueryStringValue(HKEY_CURRENT_USER, UninstallKey, 'InstallLocation', OldLocation) then
+    begin
+      OldLocation := RemoveBackslashUnlessRoot(Trim(OldLocation));
+      if OldLocation <> '' then
+        Result := OldLocation;
+    end;
+  end;
+end;
+
 procedure CopyDirectoryRecursive(const SrcDir, DstDir: String);
 var
   FindRec: TFindRec;
@@ -116,19 +133,26 @@ begin
   if RegQueryStringValue(HKEY_CURRENT_USER, UninstallKey, 'InstallLocation', OldLocation) then
   begin
     OldLocation := RemoveBackslashUnlessRoot(Trim(OldLocation));
-    // 如果新旧目标路径不同，先备份旧版 data 目录到 %LOCALAPPDATA%\FormulaOCR，避免迁移丢失配置与历史
-    if (OldLocation <> '') and (CompareText(OldLocation, RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) <> 0) then
+    if OldLocation <> '' then
     begin
       OldDataDir := AddBackslash(OldLocation) + 'data';
       NewDataDir := ExpandConstant('{localappdata}\FormulaOCR');
       if DirExists(OldDataDir) then
         CopyDirectoryRecursive(OldDataDir, NewDataDir);
 
-      if RegQueryStringValue(HKEY_CURRENT_USER, UninstallKey, 'UninstallString', Uninstaller) then
+      if CompareText(OldLocation, RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) <> 0 then
       begin
-        Uninstaller := RemoveQuotes(Trim(Uninstaller));
-        if FileExists(Uninstaller) then
-          Exec(Uninstaller, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+        if RegQueryStringValue(HKEY_CURRENT_USER, UninstallKey, 'UninstallString', Uninstaller) then
+        begin
+          Uninstaller := RemoveQuotes(Trim(Uninstaller));
+          if FileExists(Uninstaller) then
+            Exec(Uninstaller, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+        end;
+      end
+      else
+      begin
+        // 覆盖同一目录时清理旧 HKCU 卸载项，避免“已安装的应用”出现重复条目
+        RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, UninstallKey);
       end;
     end;
   end;

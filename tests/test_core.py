@@ -1,0 +1,438 @@
+"""核心逻辑单元测试：导出格式化、存储持久化、热键解析、图像预处理与硬件回退。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import numpy as np
+from PIL import Image
+import pytest
+
+from formula_ocr.hotkey import MOD_ALT, MOD_CONTROL, MOD_SHIFT, parse_hotkey
+from formula_ocr.ocr_engine import (
+    FormulaOCREngine,
+    HardwareStatus,
+    post_process_latex,
+    preprocess_formula_image,
+    strip_bold_latex,
+)
+from formula_ocr.online_ocr import (
+    OnlineFormulaOCR,
+    _strip_code_fences,
+    fetch_available_models,
+    infer_default_model,
+    rank_vision_models,
+)
+from formula_ocr.storage import AppConfig, HistoryStore, format_latex, normalize_latex
+from formula_ocr.updater import (
+    UpdateAsset,
+    build_candidate_urls,
+    build_updater_powershell_script,
+    check_for_updates,
+    compute_sha256,
+    download_update_asset,
+    is_newer_version,
+    parse_github_release,
+    parse_manifest,
+    parse_sha256_sums,
+    parse_version,
+)
+
+
+def test_normalize_and_format_latex() -> None:
+    assert normalize_latex("  $$E = mc^2$$  ") == "E = mc^2"
+    assert normalize_latex("$a^2 + b^2 = c^2$") == "a^2 + b^2 = c^2"
+    assert normalize_latex(r"\[\int_0^1 x dx\]") == r"\int_0^1 x dx"
+    assert normalize_latex(r"\(x+1\)") == "x+1"
+
+    assert format_latex("x^2 + y^2", "raw") == "x^2 + y^2"
+    assert format_latex("x^2 +\n  y^2", "inline") == "$x^2 + y^2$"
+    assert format_latex("x^2 + y^2", "block") == "$$\nx^2 + y^2\n$$"
+    assert (
+        format_latex("x^2 + y^2", "equation")
+        == "\\begin{equation}\nx^2 + y^2\n\\end{equation}"
+    )
+    assert format_latex("   ", "inline") == ""
+
+
+def test_parse_hotkey_valid_and_invalid() -> None:
+    mod, vk = parse_hotkey("Ctrl+Alt+Q")
+    assert mod == (MOD_CONTROL | MOD_ALT)
+    assert vk == ord("Q")
+
+    mod2, vk2 = parse_hotkey("Ctrl+Shift+F2")
+    assert mod2 == (MOD_CONTROL | MOD_SHIFT)
+    assert vk2 == 0x71
+
+    # F 功能键允许无修饰键
+    mod3, vk3 = parse_hotkey("F9")
+    assert mod3 == 0
+    assert vk3 == 0x78
+
+    with pytest.raises(ValueError):
+        parse_hotkey("")
+    with pytest.raises(ValueError):
+        parse_hotkey("Q")
+    with pytest.raises(ValueError):
+        parse_hotkey("Ctrl+Alt")
+    with pytest.raises(ValueError):
+        parse_hotkey("Ctrl+UNKNOWNKEY")
+
+
+def test_config_and_history_store(tmp_path: Path) -> None:
+    default_cfg = AppConfig()
+    assert default_cfg.auto_copy_format == "equation"
+    assert default_cfg.device_mode == "cpu"
+
+    cfg = AppConfig(hotkey="Ctrl+Shift+S", device_mode="cpu", auto_copy_format="block")
+    cfg.save(tmp_path)
+    loaded = AppConfig.load(tmp_path)
+    assert loaded.hotkey == "Ctrl+Shift+S"
+    assert loaded.device_mode == "cpu"
+    assert loaded.auto_copy_format == "block"
+
+    store = HistoryStore(tmp_path)
+    rec = store.add_record(r"$$\frac{1}{2}$$", b"\x89PNG\r\n\x1a\nfake", "cpu", 320)
+    assert rec.latex == r"\frac{1}{2}"
+    assert Path(rec.image_path).exists()
+
+    rows = store.list_records(keyword="frac")
+    assert len(rows) == 1
+    assert rows[0].id == rec.id
+
+    store.update_latex(rec.id, r"\frac{3}{4}")
+    assert store.list_records()[0].latex == r"\frac{3}{4}"
+
+    img_path = Path(rec.image_path)
+    store.delete_record(rec.id)
+    assert store.list_records() == []
+    assert not img_path.exists()
+
+
+def test_preprocess_formula_image_dark_invert_and_alpha() -> None:
+    # 模拟深色背景亮色公式图
+    dark = Image.new("RGB", (80, 40), color=(20, 22, 28))
+    arr = np.asarray(dark).copy()
+    arr[15:25, 20:60] = 240
+    dark_img = Image.fromarray(arr)
+
+    out_dark, inverted = preprocess_formula_image(dark_img, auto_invert_dark=True, pad=10)
+    assert inverted is True
+    # 原前景区域 40x10 经紧裁后加上两侧各 10px 留白 -> 60x30
+    assert out_dark.size == (60, 30)
+    assert np.asarray(out_dark.convert("L")).mean() > 180
+
+    # 模拟透明底白纸黑字，不应被误反色
+    rgba = Image.new("RGBA", (60, 30), color=(255, 255, 255, 0))
+    out_rgba, inv_rgba = preprocess_formula_image(rgba, auto_invert_dark=True, pad=8)
+    assert inv_rgba is False
+    assert out_rgba.mode == "RGB"
+    assert out_rgba.size == (76, 46)
+
+
+def test_engine_cuda_fallback_to_cpu() -> None:
+    engine = FormulaOCREngine(device_mode="cuda")
+    engine._hardware = HardwareStatus(
+        has_nvidia_gpu=True,
+        gpu_name="Mock RTX 4060",
+        available_providers=["CUDAExecutionProvider", "CPUExecutionProvider"],
+        cuda_available=True,
+        recommended_device="cuda",
+        detail="mock",
+    )
+
+    mock_cpu_model = MagicMock()
+    mock_cpu_model.recognize.return_value = {"text": r"$$\sum_{i=1}^n i$$"}
+
+    called_devices: list[str] = []
+
+    def fake_builder(device: str, progress_cb=None):
+        called_devices.append(device)
+        if device == "cuda":
+            raise RuntimeError("CUDA OOM")
+        return mock_cpu_model
+
+    engine._build_backend_model = fake_builder  # type: ignore[method-assign]
+
+    active = engine.load()
+    assert active == "cpu"
+    assert called_devices == ["cuda", "cpu"]
+    assert "自动回退到 CPU" in engine.fallback_reason
+
+    img = Image.new("RGB", (64, 32), color=(255, 255, 255))
+    res = engine.recognize(img)
+    assert res.latex == r"\sum_{i=1}^n i"
+    assert res.device == "cpu"
+
+
+def test_post_process_latex() -> None:
+    assert post_process_latex(r"$$ \frac { 1 } { 2 } + x ^ { 2 } \quad $$") == r"\frac{1}{2}+x^{2}"
+    assert post_process_latex(r"a _ { } + \bar{} b") == "a+b"
+
+    # 回归用例：图 3 中的嵌套双撇号与单行多余 aligned / \\
+    case_fig3 = (
+        r"\begin{aligned}{\mathrm{Q}}_{\mathrm{H F}}^{'^{\prime}}"
+        r"=\int_{\mathrm{t}_{1}}^{\mathrm{t}_{2}} \mathrm{q}^{'^{\prime}} ( \mathrm{t} ) \\ \end{aligned}"
+    )
+    out_fig3 = post_process_latex(case_fig3)
+    assert r"\begin{aligned}" not in out_fig3
+    assert r"\\" not in out_fig3
+    assert r"^{'^{\prime}}" not in out_fig3
+    assert r"{Q}_{\mathrm{HF}}''" in out_fig3
+    assert "q''" in out_fig3
+
+    # 回归用例：单字母变量正斜体统一（n/t/q/Q 变斜体，\mathrm{d} 和多字母 \mathrm{HF} 保持正体，{\tt H F} 规整）
+    mixed_rm = r"{\mathrm{Q}}_{{\tt H F}}'' = \frac{1}{6\mathrm{n}} \int_{\mathrm{t}_1}^{\mathrm{t}_2} \mathrm{q}''(\mathrm{t}) \mathrm{d}\mathrm{t}"
+    norm_rm = post_process_latex(mixed_rm)
+    assert r"\mathrm{n}" not in norm_rm
+    assert r"\mathrm{t}" not in norm_rm
+    assert r"\mathrm{HF}" in norm_rm
+    assert r"\mathrm{d}" in norm_rm
+    assert r"\tt" not in norm_rm
+
+    # 回归用例：纯英文 \text{mean HF} 转为 \mathrm{mean\ HF}，含中文 \text{其中} 保持不变
+    assert post_process_latex(r"\text{mean HF} = \text{HF} + \text{其中}") == r"\mathrm{mean\ HF}=\mathrm{HF}+\text{其中}"
+
+    # 回归用例：图 5 中的 ~ 不断行空格、^{"}、^{'}、\cfrac 与 {\bf t}
+    case_fig5 = (
+        r"\mathrm{m e a n ~ H F=} \cfrac{\int_{t_{1}}^{t_{2}} q^{'} ( t )}"
+        r"{{\bf t}_{2}-{\bf t}_{1}} + q^{\"}"
+    ).replace(r'\"', '"')
+    out_fig5 = post_process_latex(case_fig5)
+    assert "~" not in out_fig5
+    assert r"\cfrac" not in out_fig5
+    assert r"\frac" in out_fig5
+    assert r"\mathbf{t}_{2}-\mathbf{t}_{1}" in out_fig5
+    assert "q'" in out_fig5
+    assert "q''" in out_fig5
+
+    # 回归用例：漏网的 '^{\prime}、^{\prime}'、全角弯引号 ” ’ 与去除粗体开关
+    assert post_process_latex(r"q'^{\prime}(t) + Q^{\prime}' + q”(x) + f’(x)") == "q''(t)+Q''+q''(x)+f'(x)"
+    bold_tex = r"\frac{\mathbf{q}''(\mathbf{t}_{2}-\mathbf{t}_{1})}{6\mathbf{n}} + \mathbb{R}"
+    assert strip_bold_latex(bold_tex) == r"\frac{q''(t_{2}-t_{1})}{6n} + \mathbb{R}"
+    assert post_process_latex(bold_tex, strip_bold=True) == r"\frac{q''(t_{2}-t_{1})}{6n}+\mathbb{R}"
+    assert r"\mathbf" in post_process_latex(bold_tex, strip_bold=False)
+
+
+def test_online_ocr_parsing_and_mock_request(monkeypatch) -> None:
+    assert _strip_code_fences("```latex\nE = mc^2\n```") == "E = mc^2"
+
+    class FakeResp:
+        status_code = 200
+        text = ""
+        reason = "OK"
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "```latex\n$$\\mathbf{q}”(\\theta) = \\frac{1}{6\\mathbf{n}}$$\n```"
+                        }
+                    }
+                ]
+            }
+
+    monkeypatch.setattr("requests.post", lambda *a, **kw: FakeResp())
+
+    client = OnlineFormulaOCR(
+        base_url="https://example.com/v1",
+        api_key="test-key",
+        model="qwen-vl-max-latest",
+    )
+    img = Image.new("RGB", (64, 32), color=(255, 255, 255))
+    res = client.recognize(img, strip_bold=True)
+    assert res.latex == r"q''(\theta)=\frac{1}{6n}"
+    assert res.device == "online:qwen-vl-max-latest"
+
+    # 验证视觉模型排序与 DeepSeek 自动推断/自动拉取
+    ranked = rank_vision_models(["deepseek-chat", "deepseek-reasoner", "deepseek-flash"])
+    assert ranked[0] == "deepseek-flash"
+    assert infer_default_model("https://api.deepseek.com") == "deepseek-flash"
+
+    class FakeModelsResp:
+        status_code = 200
+        text = ""
+        reason = "OK"
+
+        def json(self):
+            return {
+                "data": [
+                    {"id": "deepseek-chat"},
+                    {"id": "deepseek-flash"},
+                    {"id": "deepseek-reasoner"},
+                ]
+            }
+
+    monkeypatch.setattr("requests.get", lambda *a, **kw: FakeModelsResp())
+    fetched = fetch_available_models("https://api.deepseek.com", "test-key")
+    assert fetched[0] == "deepseek-flash"
+
+    # 留空模型名时自动获取并使用 deepseek-flash
+    auto_client = OnlineFormulaOCR(
+        base_url="https://api.deepseek.com",
+        api_key="test-key",
+        model="",
+    )
+    res_auto = auto_client.recognize(img, strip_bold=True)
+    assert res_auto.device == "online:deepseek-flash"
+
+
+def test_updater_version_and_manifest_selection() -> None:
+    assert parse_version("v1.2.0") == (1, 2, 0)
+    assert is_newer_version("1.2.1", "1.2.0") is True
+    assert is_newer_version("v1.10.0", "1.2.9") is True
+    assert is_newer_version("1.2", "1.2.0") is False
+    assert is_newer_version("1.1.9", "1.2.0") is False
+
+    raw_url = "https://github.com/876679875/formula_ocr/releases/download/v1.2.1/FormulaOCR-v1.2.1-Update.exe"
+    urls = build_candidate_urls(raw_url, github_mirror="mirror.example.com")
+    assert urls[0] == f"https://mirror.example.com/{raw_url}"
+    assert urls[-1] == raw_url
+    assert len(urls) >= 3
+
+    # 无 SHA-256 时禁用第三方公共镜像，仅保留直连
+    direct_only = build_candidate_urls(raw_url, allow_public_mirrors=False)
+    assert direct_only == [raw_url]
+
+    manifest = {
+        "version": "1.2.1",
+        "tag": "v1.2.1",
+        "runtime_revision": 1,
+        "notes": "修复复杂公式识别",
+        "installer": {
+            "name": "FormulaOCR-v1.2.1-Setup.exe",
+            "url": "https://github.com/876679875/formula_ocr/releases/download/v1.2.1/FormulaOCR-v1.2.1-Setup.exe",
+            "sha256": "a" * 64,
+            "size": 280_000_000,
+        },
+        "patch": {
+            "name": "FormulaOCR-v1.2.1-Update.exe",
+            "url": raw_url,
+            "sha256": "b" * 64,
+            "size": 8_000_000,
+        },
+    }
+    # runtime_revision 一致时优先选轻量 patch 安装包
+    info_patch = parse_manifest(manifest, current_runtime_revision=1)
+    assert info_patch is not None
+    assert info_patch.selected_asset.kind == "patch"
+    assert info_patch.selected_asset.name == "FormulaOCR-v1.2.1-Update.exe"
+
+    # runtime_revision 变化时自动切回完整 Setup 安装包
+    info_full = parse_manifest(manifest, current_runtime_revision=0)
+    assert info_full is not None
+    assert info_full.selected_asset.kind == "installer"
+    assert info_full.selected_asset.name == "FormulaOCR-v1.2.1-Setup.exe"
+
+
+def test_updater_github_release_fallback_and_download(monkeypatch, tmp_path: Path) -> None:
+    sums = parse_sha256_sums(
+        f"{'1' * 64}  FormulaOCR-v1.3.0-Setup.exe\n"
+        f"{'2' * 64} *FormulaOCR-v1.3.0-Update.exe\n"
+    )
+    release_payload = {
+        "tag_name": "v1.3.0",
+        "body": "新增功能\n<!-- runtime_revision:1 -->",
+        "html_url": "https://github.com/876679875/formula_ocr/releases/tag/v1.3.0",
+        "assets": [
+            {
+                "name": "FormulaOCR-v1.3.0-Setup.exe",
+                "browser_download_url": "https://github.com/876679875/formula_ocr/releases/download/v1.3.0/FormulaOCR-v1.3.0-Setup.exe",
+                "size": 250_000_000,
+            },
+            {
+                "name": "FormulaOCR-v1.3.0-Update.exe",
+                "browser_download_url": "https://github.com/876679875/formula_ocr/releases/download/v1.3.0/FormulaOCR-v1.3.0-Update.exe",
+                "size": 7_500_000,
+            },
+        ],
+    }
+    info = parse_github_release(release_payload, sha256_map=sums, current_runtime_revision=1)
+    assert info is not None
+    assert info.version == "1.3.0"
+    assert info.selected_asset.kind == "patch"
+    assert info.selected_asset.sha256 == "2" * 64
+
+    # 模拟下载：第一条镜像返回网页报错，第二条镜像校验通过
+    good_bytes = b"MZ" + b"fake-inno-installer-payload" * 32
+    expected_sha = compute_sha256_bytes(good_bytes)
+    asset = UpdateAsset(
+        name="FormulaOCR-v1.3.0-Update.exe",
+        url="https://github.com/876679875/formula_ocr/releases/download/v1.3.0/FormulaOCR-v1.3.0-Update.exe",
+        sha256=expected_sha,
+        size=len(good_bytes),
+        kind="patch",
+    )
+
+    calls: list[str] = []
+
+    class FakeStreamResp:
+        def __init__(self, status_code: int, content_type: str, data: bytes) -> None:
+            self.status_code = status_code
+            self.headers = {"Content-Type": content_type, "Content-Length": str(len(data))}
+            self._data = data
+
+        def iter_content(self, chunk_size: int = 8192):
+            yield self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_get(url: str, **kwargs):
+        calls.append(url)
+        if len(calls) == 1:
+            return FakeStreamResp(200, "text/html; charset=utf-8", b"<html>proxy error</html>")
+        return FakeStreamResp(200, "application/octet-stream", good_bytes)
+
+    monkeypatch.setattr("requests.get", fake_get)
+    out = download_update_asset(asset, version="1.3.0", dest_dir=tmp_path)
+    assert out.exists()
+    assert compute_sha256(out) == expected_sha
+    assert len(calls) == 2
+
+    # 校验 PowerShell 安装脚本生成
+    script = build_updater_powershell_script(
+        installer_path=out,
+        install_dir=Path(r"C:\Users\Test User\FormulaOCR"),
+        exe_path=Path(r"C:\Users\Test User\FormulaOCR\FormulaOCR.exe"),
+        pid=12345,
+        log_path=tmp_path / "updater.log",
+    )
+    assert "/SILENT" in script
+    assert "/DIR=" in script
+    assert "$oldPid = 12345" in script
+
+    # 模拟 check_for_updates 优先命中 jsDelivr manifest
+    class FakeJsonResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "version": "1.2.5",
+                "tag": "v1.2.5",
+                "runtime_revision": 1,
+                "notes": "优化体验",
+                "patch": {
+                    "name": "FormulaOCR-v1.2.5-Update.exe",
+                    "url": asset.url,
+                    "sha256": expected_sha,
+                    "size": len(good_bytes),
+                },
+            }
+
+    monkeypatch.setattr("requests.get", lambda *a, **kw: FakeJsonResp())
+    chk = check_for_updates(current_version="1.2.0", current_runtime_revision=1)
+    assert chk.has_update is True
+    assert chk.latest is not None
+    assert chk.latest.source == "jsdelivr"
+
+
+def compute_sha256_bytes(data: bytes) -> str:
+    import hashlib
+
+    return hashlib.sha256(data).hexdigest()

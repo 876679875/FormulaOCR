@@ -1,0 +1,31 @@
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Build & release artifacts
+build/
+dist/
+dist_v*/
+release_out/
+*.exe
+*.zip
+
+# Local models (large binaries fetched on demand or bundled in Releases)
+models/
+
+# Runtime user data (API keys, SQLite history, screenshots, logs)
+data/
+
+# Local private handoff notes
+HANDOFF.md
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

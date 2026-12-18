@@ -1,0 +1,98 @@
+name: Build & Publish Windows Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.2.0)"
+        required: true
+      notes:
+        description: "Release notes"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-installer:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" pyinstaller
+
+      - name: Run unit tests
+        run: pytest -v
+
+      - name: Determine release version
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ github.event.inputs.tag }}"
+            $notes = "${{ github.event.inputs.notes }}"
+          } else {
+            $tag = "${{ github.ref_name }}"
+            $notes = ""
+          }
+          $ver = $tag.TrimStart("v", "V")
+          if (-not $notes) {
+            $notes = "FormulaOCR $tag Windows 安装包正式发布。"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "notes=$notes" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Build Setup.exe and Update.exe with Inno Setup
+        shell: pwsh
+        run: |
+          python scripts/build_release.py `
+            --version "${{ steps.meta.outputs.version }}" `
+            --notes "${{ steps.meta.outputs.notes }}" `
+            --download-model `
+            --update-manifest
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: FormulaOCR ${{ steps.meta.outputs.tag }}
+          body: |
+            ${{ steps.meta.outputs.notes }}
+
+            ### 安装说明
+            - **首次安装**：下载并运行 `FormulaOCR-v${{ steps.meta.outputs.version }}-Setup.exe`（内置离线模型，开箱即用）。
+            - **已安装旧版**：在软件内点击「检查更新」自动升级，或直接运行 `FormulaOCR-v${{ steps.meta.outputs.version }}-Update.exe`（仅覆盖程序本体，保留本地配置与历史记录）。
+          files: |
+            release_out/FormulaOCR-v${{ steps.meta.outputs.version }}-Setup.exe
+            release_out/FormulaOCR-v${{ steps.meta.outputs.version }}-Update.exe
+            release_out/SHA256SUMS.txt
+
+      - name: Sync latest.json to main branch
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout main
+          Copy-Item -Force release_out/latest.json latest.json
+          if (git status --porcelain latest.json) {
+            git add latest.json
+            git commit -m "chore: update latest.json for ${{ steps.meta.outputs.tag }} [skip ci]"
+            git push origin main
+          }

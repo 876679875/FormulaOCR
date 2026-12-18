@@ -2,7 +2,7 @@
 ; 统一使用当前用户级安装（PrivilegesRequired=lowest），免 UAC 弹窗且与增量更新权限一致。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.3.0"
+  #define MyAppVersion "1.4.0"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "..\dist\FormulaOCR"
@@ -36,7 +36,7 @@ OutputDir={#OutputDir}
 OutputBaseFilename=FormulaOCR-v{#MyAppVersion}-Setup
 SetupIconFile=..\assets\app.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
-Compression=lzma2/normal
+Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
@@ -50,6 +50,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"
+
+[InstallDelete]
+; 升级时清理旧版 _internal 残留（例如 v1.2/v1.3 的 QtWebEngine 文件），严格不触碰 data 与 models 目录
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
 ; 程序本体与运行库（严格不包含用户 data/ 目录，升级自动保留用户配置与历史）

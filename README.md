@@ -82,6 +82,12 @@ uv pip install --no-deps -e .
 
 ## 更新日志
 
+### v1.4.0
+**大幅安装包瘦身（Edge WebView2 替换内置 Chromium）**
+- 离线 KaTeX 预览引擎由重型 `QtWebEngine`（Chromium）切换为 Windows 系统原生 **Edge WebView2**（复用 PySide6 自带 `qtwebview_webview2.dll`），并将离线 KaTeX CSS/JS 与 `.woff2` 字体内联为 628 KB 单页渲染，彻底移除 338 MB Chromium 运行库依赖与沙盒崩溃风险。
+- 优化打包清单与压缩：剔除 `PIL/_avif`、非中英文翻译包、未使用的 QML 控件目录及冗余 `.ttf`/`.woff` 字体，Inno Setup 升级为 `lzma2/ultra64` 高压缩，保留完整离线 `mfr-1.5` ONNX 模型不做量化。
+- 完整安装包新增旧版 `_internal` 自动清理规则（严格保留用户 `data/` 与 `models/`），`v1.2`/`v1.3` 老用户升级后自动释放约 300 MB 磁盘空间；`RUNTIME_REVISION` 升级至 `3`。
+
 ### v1.3.0
 **安全与自动更新加固**
 - 收紧更新信任链：版本清单 `latest.json` 与 `SHA256SUMS.txt` 仅从官方可信渠道拉取，第三方镜像只用于传输安装包二进制；强制要求合法 64 位 SHA-256，并在拉起安装程序前二次复核。

@@ -622,6 +622,25 @@ def test_codex_stability_and_latex_regressions(monkeypatch, tmp_path: Path) -> N
     assert list(store.images_dir.glob("*.png")) == []
 
 
+def test_webview2_preview_self_contained_katex_html() -> None:
+    from formula_ocr.preview import (
+        build_self_contained_katex_html,
+        resolve_katex_dir,
+        resolve_preview_qml,
+    )
+
+    katex_dir = resolve_katex_dir()
+    qml_path = resolve_preview_qml()
+    assert qml_path.is_file()
+    html = build_self_contained_katex_html(katex_dir)
+    raw_bytes = html.encode("utf-8")
+    # 必须严格低于 WebView2 NavigateToString 2 MB 上限
+    assert 200_000 < len(raw_bytes) < 1_500_000
+    assert "data:font/woff2;base64," in html
+    assert "window.__renderLatex" in html
+    assert "url(fonts/" not in html
+
+
 def compute_sha256_bytes(data: bytes) -> str:
     import hashlib
 

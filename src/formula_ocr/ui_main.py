@@ -1213,6 +1213,7 @@ class MainWindow(QMainWindow):
         self._shutting_down = True
         self._force_quit = True
         self._preview_timer.stop()
+        self.preview_widget.cleanup()
         self._hotkey_mgr.cleanup()
         self._tray.hide()
         if self._before_quit_hook is not None:

@@ -9,10 +9,8 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
-# 必须在导入 PySide6.QtWebEngineWidgets / 创建 QApplication 之前设置，
-# 避免 Windows 环境下 Chromium 子进程沙盒初始化触发 0x80000003 崩溃。
-os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
-os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--no-sandbox")
+# 强制使用 Windows 原生 Edge WebView2 后端，避免打包庞大的 QtWebEngine Chromium 内核
+os.environ.setdefault("QT_WEBVIEW_PLUGIN", "webview2")
 
 from PySide6.QtCore import QCoreApplication, Qt
 from PySide6.QtGui import QColor, QPalette
@@ -21,6 +19,11 @@ from PySide6.QtWidgets import QApplication
 
 from .storage import get_default_data_dir
 from .ui_main import MainWindow
+
+try:
+    from PySide6.QtWebView import QtWebView
+except Exception:
+    QtWebView = None  # type: ignore[assignment]
 
 _SERVER_NAME = "FormulaOCR_SingleInstance_v1"
 _WIN_MUTEX_NAME = "Local\\FormulaOCR_SingleInstance_Mutex_v1"
@@ -124,10 +127,17 @@ def _apply_light_theme(app: QApplication) -> None:
 
 def main() -> int:
     try:
+        # 将 Edge WebView2 缓存统一收纳到 data/webview2 下，不污染安装目录
+        webview_cache = get_default_data_dir() / "webview2"
+        webview_cache.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("WEBVIEW2_USER_DATA_FOLDER", str(webview_cache))
+
         QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
         QApplication.setHighDpiScaleFactorRoundingPolicy(
             Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
         )
+        if QtWebView is not None and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+            QtWebView.initialize()
         app = QApplication(sys.argv)
         _apply_light_theme(app)
         app.setApplicationName("FormulaOCR")

@@ -1,19 +1,19 @@
 {
-  "version": "1.6.0",
-  "tag": "v1.6.0",
+  "version": "1.6.1",
+  "tag": "v1.6.1",
   "runtime_revision": 6,
-  "release_url": "https://github.com/876679875/FormulaOCR/releases/tag/v1.6.0",
-  "notes": "FormulaOCR v1.6.0 Windows 安装包正式发布。",
+  "release_url": "https://github.com/876679875/FormulaOCR/releases/tag/v1.6.1",
+  "notes": "- **优化应用内更新下载稳定性，消除后半段掉速**：\n  - 测速采样从 2 字节改为 **256 KB 真实吞吐测速**，并给予 GitHub 官方 CDN 稳定性加权与 2 秒等待窗口，避免高带宽官方节点被低延迟但会中段限速的免费镜像抢跑。\n  - 将固定 4 大块分片重构为 **4 线程动态小分片队列（每片 ≤ 4 MB）+ HTTP Keep-Alive 复用**，消除 80% 后仅剩单条慢连接磨洋工的拖尾掉速；支持按最近 8 秒滑窗速度检测限流，自动将剩余分片无缝热切至备用节点（不丢弃已下载分片）。\n- **修复发布流程中文更新日志提取**：CI 打包阶段直接启用 `PYTHONUTF8=1` 并以 UTF-8 文件写入更新说明，更新弹窗完整展示当版更新内容。",
   "installer": {
-    "name": "FormulaOCR-v1.6.0-Setup.exe",
-    "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.6.0/FormulaOCR-v1.6.0-Setup.exe",
-    "sha256": "12e11b276df0a942ab088dca56acbf42cfb8e144740e9a063138de616b57e232",
-    "size": 168734435
+    "name": "FormulaOCR-v1.6.1-Setup.exe",
+    "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.6.1/FormulaOCR-v1.6.1-Setup.exe",
+    "sha256": "6b3d5c1e494c0fa886eeb9444174ad18e8d14a988a0f317eadf1d78bb58912bc",
+    "size": 168737388
   },
   "patch": {
-    "name": "FormulaOCR-v1.6.0-Update.exe",
-    "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.6.0/FormulaOCR-v1.6.0-Update.exe",
-    "sha256": "f31fa846d361d9482756ad430531cd19bd8c51c692dff5f0a2d9a2ed11a4866a",
-    "size": 12798420
+    "name": "FormulaOCR-v1.6.1-Update.exe",
+    "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.6.1/FormulaOCR-v1.6.1-Update.exe",
+    "sha256": "e7b2c11f3fd08430d9c1a7be779c18ffae6e8424dcd2471987d640db415af220",
+    "size": 12801568
   }
 }

@@ -1084,7 +1084,7 @@ class SettingsDialog(QDialog):
 
         self.github_mirror_edit = QLineEdit(config.github_mirror, self)
         self.github_mirror_edit.setPlaceholderText(
-            "留空自动尝试内置国内加速节点并回退直连（如 https://gh-proxy.com/）"
+            "留空自动测速择优内置国内加速节点并回退直连（如 https://edgeone.gh-proxy.org/）"
         )
         form.addRow("更新下载镜像源：", self.github_mirror_edit)
 

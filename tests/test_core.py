@@ -1137,3 +1137,45 @@ def compute_sha256_bytes(data: bytes) -> str:
     import hashlib
 
     return hashlib.sha256(data).hexdigest()
+
+
+def test_updater_failed_probe_not_treated_as_unprobed(monkeypatch, tmp_path: Path) -> None:
+    import formula_ocr.updater as upd
+
+    raw_url = "https://github.com/876679875/FormulaOCR/releases/download/v1.6.5/FormulaOCR-v1.6.5-Update.exe"
+    urls_default = build_candidate_urls(raw_url, prefer_direct=False)
+    assert urls_default[0].startswith("https://edgeone.gh-proxy.org/")
+    assert not any("ghfast.top" in u for u in urls_default)
+
+    total = 5 * 1024 * 1024
+    fake_sha = "b" * 64
+    asset = UpdateAsset(
+        name="FormulaOCR-v1.6.5-Update.exe",
+        url=raw_url,
+        sha256=fake_sha,
+        size=total,
+        kind="patch",
+    )
+
+    def fake_probe(url: str, **kwargs):
+        if "edgeone.gh-proxy.org" in url:
+            return (True, url, total, 600_000.0)
+        raise ConnectionError("dead mirror")
+
+    captured: dict[str, object] = {}
+
+    def fake_parallel(range_sources, *, total, part_path, has_unprobed_fallbacks, **kwargs):
+        captured["range_sources"] = list(range_sources)
+        captured["has_unprobed_fallbacks"] = has_unprobed_fallbacks
+        part_path.write_bytes(b"MZ" + b"0" * (total - 2))
+        return total, fake_sha
+
+    monkeypatch.setattr(upd, "has_system_proxy", lambda: False)
+    monkeypatch.setattr(upd, "_probe_range_support", fake_probe)
+    monkeypatch.setattr(upd, "_download_parallel_chunks", fake_parallel)
+
+    out = download_update_asset(asset, version="1.6.5", dest_dir=tmp_path)
+    assert out.is_file()
+    assert captured["has_unprobed_fallbacks"] is False
+    assert len(captured["range_sources"]) == 1
+    assert "edgeone.gh-proxy.org" in captured["range_sources"][0][0]

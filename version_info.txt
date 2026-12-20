@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 6, 3, 0),
-    prodvers=(1, 6, 3, 0),
+    filevers=(1, 6, 4, 0),
+    prodvers=(1, 6, 4, 0),
     mask=0x3F,
     flags=0x0,
     OS=0x40004,
@@ -17,11 +17,11 @@ VSVersionInfo(
           [
             StringStruct('CompanyName', 'FormulaOCR'),
             StringStruct('FileDescription', 'FormulaOCR 本地离线数学公式识别工具'),
-            StringStruct('FileVersion', '1.6.3.0'),
+            StringStruct('FileVersion', '1.6.4.0'),
             StringStruct('InternalName', 'FormulaOCR'),
             StringStruct('OriginalFilename', 'FormulaOCR.exe'),
             StringStruct('ProductName', 'FormulaOCR'),
-            StringStruct('ProductVersion', '1.6.3.0'),
+            StringStruct('ProductVersion', '1.6.4.0'),
           ]
         )
       ]

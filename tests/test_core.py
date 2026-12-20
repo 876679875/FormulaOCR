@@ -925,7 +925,7 @@ def test_online_presets_and_error_classification(monkeypatch) -> None:
     assert exc_info.value.category == "quota"
 
 
-def test_updater_powershell_spawn_and_readme_changelog(tmp_path: Path) -> None:
+def test_updater_powershell_spawn_and_readme_changelog(monkeypatch, tmp_path: Path) -> None:
     import subprocess
     import sys
 
@@ -988,31 +988,54 @@ def test_updater_powershell_spawn_and_readme_changelog(tmp_path: Path) -> None:
     from formula_ocr.ui_main import MainWindow
 
     app = QApplication.instance() or QApplication([])
+    copied_bucket: list[str] = []
+
+    class DummyClipboard:
+        def setText(self, text: str) -> None:
+            copied_bucket.append(text)
+
+        def text(self) -> str:
+            return copied_bucket[-1] if copied_bucket else ""
+
+    monkeypatch.setattr(QApplication, "clipboard", staticmethod(lambda: DummyClipboard()))
+
     store = HistoryStore(tmp_path / "hist_multi")
     r1 = store.add_record("a + b", b"\x89PNG\r\n\x1a\n1", "cpu", 10)
     r2 = store.add_record("c + d", b"\x89PNG\r\n\x1a\n2", "cpu", 12)
     r3 = store.add_record("e + f", b"\x89PNG\r\n\x1a\n3", "cpu", 15)
 
-    win = MainWindow(app, config=AppConfig(auto_check_update=False), store=store, auto_preload=False)
-    assert win.history_list.selectionMode() == QAbstractItemView.SelectionMode.ExtendedSelection
-    assert win.history_list.count() == 3
+    win = MainWindow(
+        app,
+        config=AppConfig(auto_check_update=False, minimize_to_tray=False),
+        store=store,
+        auto_preload=False,
+    )
+    try:
+        assert win.history_list.selectionMode() == QAbstractItemView.SelectionMode.ExtendedSelection
+        assert win.history_list.count() == 3
 
-    # 模拟多选前 2 条并验证计数徽章、批量复制与批量删除
-    win.history_list.item(0).setSelected(True)
-    win.history_list.item(1).setSelected(True)
-    assert "已选 2 / 3" == win.history_count_label.text()
-    selected = win._get_selected_history_records()
-    assert [r.id for r in selected] == [r3.id, r2.id]
+        # 模拟多选前 2 条并验证计数徽章、批量复制与批量删除
+        win.history_list.item(0).setSelected(True)
+        win.history_list.item(1).setSelected(True)
+        assert "已选 2 / 3" == win.history_count_label.text()
+        selected = win._get_selected_history_records()
+        assert [r.id for r in selected] == [r3.id, r2.id]
 
-    win._copy_history_records(selected, "inline")
-    assert QApplication.clipboard().text() == "$e + f$\n$c + d$"
+        win._copy_history_records(selected, "inline")
+        assert copied_bucket[-1] == "$e + f$\n$c + d$"
 
-    win._delete_selected_history(confirm=False)
-    assert win.history_list.count() == 1
-    remaining = store.list_records()
-    assert [r.id for r in remaining] == [r1.id]
-    win.preview_widget.cleanup()
-    win.close()
+        win._delete_selected_history(confirm=False)
+        assert win.history_list.count() == 1
+        remaining = store.list_records()
+        assert [r.id for r in remaining] == [r1.id]
+    finally:
+        win._force_quit = True
+        win._shutting_down = True
+        win._preview_timer.stop()
+        win.preview_widget.cleanup()
+        win._hotkey_mgr.cleanup()
+        win._tray.hide()
+        win.close()
 
 
 def test_updater_proxy_routing_and_parallel_chunk_download(monkeypatch, tmp_path: Path) -> None:

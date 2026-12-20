@@ -54,7 +54,21 @@ jobs:
           python -m pip install --no-deps -e .
 
       - name: Run unit tests
-        run: pytest -v
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONUTF8: "1"
+        run: |
+          $out = pytest -v --tb=short 2>&1
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) {
+            $summary = ($out | Where-Object { $_ -match 'FAILED|ERROR|AssertionError|E   ' } | Select-Object -First 12) -join " | "
+            if ($summary) {
+              Write-Host "::error title=Unit test failure::$summary"
+            }
+            exit $code
+          }
 
       - name: Prepare release metadata safely
         id: meta

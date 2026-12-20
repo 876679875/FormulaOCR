@@ -438,7 +438,7 @@ def test_updater_github_release_fallback_and_download(monkeypatch, tmp_path: Pat
     chk = check_for_updates(current_version="1.2.0", current_runtime_revision=1)
     assert chk.has_update is True
     assert chk.latest is not None
-    assert chk.latest.source == "github-raw"
+    assert chk.latest.source in ("github-raw", "jsdelivr")
 
     # 回归：当 github-raw 失败且 jsDelivr 返回过期旧缓存时，应继续复核 GitHub Releases API 发现新版
     def stale_cdn_then_api(url: str, **kwargs):
@@ -1179,3 +1179,48 @@ def test_updater_failed_probe_not_treated_as_unprobed(monkeypatch, tmp_path: Pat
     assert captured["has_unprobed_fallbacks"] is False
     assert len(captured["range_sources"]) == 1
     assert "edgeone.gh-proxy.org" in captured["range_sources"][0][0]
+
+
+def test_updater_check_concurrent_race_ignores_slow_raw(monkeypatch) -> None:
+    import threading
+    import time as _time
+    import formula_ocr.updater as upd
+
+    release_evt = threading.Event()
+    fake_sha = "c" * 64
+    fake_manifest = {
+        "version": "1.6.6",
+        "tag": "v1.6.6",
+        "runtime_revision": 6,
+        "notes": "fast check",
+        "installer": {
+            "name": "FormulaOCR-v1.6.6-Setup.exe",
+            "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.6.6/FormulaOCR-v1.6.6-Setup.exe",
+            "sha256": fake_sha,
+            "size": 10000,
+        },
+        "patch": {
+            "name": "FormulaOCR-v1.6.6-Update.exe",
+            "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.6.6/FormulaOCR-v1.6.6-Update.exe",
+            "sha256": fake_sha,
+            "size": 2000,
+        },
+    }
+
+    def fake_fetch(url: str, timeout=(3.0, 5.0)):
+        if "raw.githubusercontent.com" in url:
+            release_evt.wait(timeout=3.0)
+            raise TimeoutError("slow raw")
+        return fake_manifest
+
+    monkeypatch.setattr(upd, "_fetch_json", fake_fetch)
+    t0 = _time.monotonic()
+    try:
+        res = check_for_updates(current_version="1.6.5", current_runtime_revision=6)
+        dt = _time.monotonic() - t0
+    finally:
+        release_evt.set()
+
+    assert res.has_update is True
+    assert res.latest is not None and res.latest.version == "1.6.6"
+    assert dt < 1.0

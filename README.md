@@ -85,6 +85,10 @@ uv pip install --no-deps -e .
 
 ## 更新日志
 
+### v1.6.6
+- **检查更新提速至 0.2~2 秒（告别 30+ 秒卡顿）**：
+  - 将检查更新改为多官方受信任节点并发竞速（`cdn.jsdelivr.net`、`raw.githubusercontent.com`、`api.github.com`）并收紧单连接超时与总墙钟上限，彻底避免直连 `raw.githubusercontent.com` 多 IP 累加超时拖慢几十秒；全程不降低官方源安全校验等级。
+
 ### v1.6.5
 - **大幅提速并加固应用内在线更新下载**：
   - 更新内置国内加速节点池为实测高速稳定节点（`edgeone.gh-proxy.org`、`cdn.gh-proxy.org`、`hk.gh-proxy.org`、`gh-proxy.com`），移除已失效的 `ghfast.top`。

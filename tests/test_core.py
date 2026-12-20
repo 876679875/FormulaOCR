@@ -970,13 +970,16 @@ def test_updater_proxy_routing_and_parallel_chunk_download(monkeypatch, tmp_path
     assert custom_first[0] == f"https://my-cdn.example/{raw_url}"
     assert custom_first[1] == raw_url
 
-    # 模拟 4 线程分片并发下载（缩小 _PARALLEL_MIN_BYTES 以便单测快速验证）
+    # 模拟 4 线程动态小分片队列下载（缩小阈值以便单测快速验证）
     payload = b"MZ" + (b"FormulaOCR-Parallel-Chunk-Test-Data-" * 8000)
     expected_sha = compute_sha256_bytes(payload)
     monkeypatch.setattr(upd, "_PARALLEL_MIN_BYTES", 32 * 1024)
+    monkeypatch.setattr(upd, "_DYNAMIC_CHUNK_BYTES", 64 * 1024)
+    monkeypatch.setattr(upd, "_PROBE_SAMPLE_BYTES", 16 * 1024)
     monkeypatch.setattr(upd, "has_system_proxy", lambda: True)
 
     seen_ranges: list[str] = []
+    seen_urls: list[str] = []
 
     class RangeResp:
         def __init__(self, status_code: int, data: bytes, headers: dict[str, str], url: str) -> None:
@@ -998,10 +1001,17 @@ def test_updater_proxy_routing_and_parallel_chunk_download(monkeypatch, tmp_path
     def fake_get(url: str, headers=None, **kwargs):
         rng = (headers or {}).get("Range", "")
         seen_ranges.append(rng)
+        seen_urls.append(url)
         m = _re.match(r"^bytes=(\d+)-(\d+)$", rng)
         assert m is not None
         start, end = int(m.group(1)), int(m.group(2))
         slice_bytes = payload[start : end + 1]
+        # 模拟 gh-proxy 首包快但带宽略低，官方直连高吞吐
+        resolved = (
+            "https://release-assets.githubusercontent.com/signed-v161"
+            if url == raw_url or "release-assets.githubusercontent.com" in url
+            else url
+        )
         return RangeResp(
             206,
             slice_bytes,
@@ -1010,30 +1020,32 @@ def test_updater_proxy_routing_and_parallel_chunk_download(monkeypatch, tmp_path
                 "Content-Length": str(len(slice_bytes)),
                 "Content-Range": f"bytes {start}-{end}/{len(payload)}",
             },
-            "https://release-assets.githubusercontent.com/signed-v154",
+            resolved,
         )
 
     monkeypatch.setattr("requests.get", fake_get)
+    monkeypatch.setattr("requests.Session.get", lambda self, url, **kw: fake_get(url, **kw))
     progress_msgs: list[str] = []
     out = download_update_asset(
         UpdateAsset(
-            name="FormulaOCR-v1.5.4-Update.exe",
+            name="FormulaOCR-v1.6.1-Update.exe",
             url=raw_url,
             sha256=expected_sha,
             size=len(payload),
             kind="patch",
         ),
-        version="1.5.4",
+        version="1.6.1",
         dest_dir=tmp_path,
         progress_cb=lambda cur, tot, msg: progress_msgs.append(msg),
     )
     assert out.is_file()
     assert out.read_bytes() == payload
     assert compute_sha256(out) == expected_sha
-    # 1 次 bytes=0-1 探测 + >=2 次并发分片请求
-    assert seen_ranges[0] == "bytes=0-1"
-    assert len(seen_ranges) >= 3
+    # 探测采样 Range + 多个动态小分片并发请求，且最终合并完整无损
+    assert any(r.startswith("bytes=0-") for r in seen_ranges)
+    assert len(seen_ranges) >= 5
     assert any("线程" in m for m in progress_msgs)
+    assert any("release-assets.githubusercontent.com" in u for u in seen_urls)
 
 
 def compute_sha256_bytes(data: bytes) -> str:

@@ -64,6 +64,7 @@ jobs:
           INPUT_TAG: ${{ github.event.inputs.tag }}
           INPUT_NOTES: ${{ github.event.inputs.notes }}
           REF_NAME: ${{ github.ref_name }}
+          PYTHONUTF8: "1"
         run: |
           if ($env:EVENT_NAME -eq "workflow_dispatch") {
             $tag = $env:INPUT_TAG.Trim()
@@ -77,16 +78,15 @@ jobs:
             exit 1
           }
           $ver = $tag.Substring(1)
-          if ([string]::IsNullOrWhiteSpace($notes)) {
-            $extracted = (python scripts/build_release.py --version "$ver" --print-notes) -join "`n"
-            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($extracted)) {
-              $notes = $extracted.Trim()
-            } else {
-              $notes = "FormulaOCR $tag Windows 安装包正式发布。"
-            }
-          }
           New-Item -ItemType Directory -Force -Path release_out | Out-Null
-          Set-Content -Path release_out/release_notes.txt -Value $notes -Encoding UTF8
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+            python scripts/build_release.py --version "$ver" --write-notes-file "release_out/release_notes.txt"
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path "release_out/release_notes.txt")) {
+              Set-Content -Path release_out/release_notes.txt -Value "FormulaOCR $tag Windows 安装包正式发布。" -Encoding UTF8
+            }
+          } else {
+            Set-Content -Path release_out/release_notes.txt -Value $notes -Encoding UTF8
+          }
 
           $runtimeRev = python -c "import formula_ocr; print(formula_ocr.RUNTIME_REVISION)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -183,10 +183,19 @@ def main() -> int:
     parser.add_argument("--skip-pyinstaller", action="store_true", help="跳过 PyInstaller，直接复用 dist/FormulaOCR")
     parser.add_argument("--update-manifest", action="store_true", help="同步覆写仓库根目录 latest.json")
     parser.add_argument("--print-notes", action="store_true", help="仅从 README.md 提取并打印该版本的更新日志")
+    parser.add_argument("--write-notes-file", default="", help="将从 README.md 提取的更新日志直接写入指定 UTF-8 文件")
     args = parser.parse_args()
 
     version = args.version.strip().lstrip("vV")
+    if args.write_notes_file:
+        extracted = extract_changelog_notes(version) or f"FormulaOCR v{version} Windows 安装包正式发布。"
+        out_notes = Path(args.write_notes_file)
+        out_notes.parent.mkdir(parents=True, exist_ok=True)
+        out_notes.write_text(extracted, encoding="utf-8")
+        return 0
     if args.print_notes:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         extracted = extract_changelog_notes(version)
         print(extracted or f"FormulaOCR v{version} Windows 安装包正式发布。")
         return 0

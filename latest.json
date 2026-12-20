@@ -1,19 +1,19 @@
 {
-  "version": "1.6.4",
-  "tag": "v1.6.4",
+  "version": "1.6.5",
+  "tag": "v1.6.5",
   "runtime_revision": 6,
-  "release_url": "https://github.com/876679875/FormulaOCR/releases/tag/v1.6.4",
-  "notes": "- **识别历史支持多选与批量操作**：\n  - 支持 `Ctrl` 逐条多选、`Shift` 区间连选、`Ctrl+A` 全选以及按 `Delete` 键一键删除选中记录。\n  - 多选 2 条及以上时自动显示已选数量与「删除(N)」按钮，右键菜单支持批量复制纯 LaTeX、`$...$`、`$$...$$`、`equation` 与批量删除。\n- **修复高根号顶部横线双重重影感**：将高根号拐角与右侧顶梁合并为单一闭合矢量路径，消除粗细台阶与接缝。\n- **美化更新弹窗日志排版**：更新说明改为分层富文本展示（自动渲染粗体、行内代码徽章与两级列表），移除原始 Markdown 符号与蓝色焦点框。",
+  "release_url": "https://github.com/876679875/FormulaOCR/releases/tag/v1.6.5",
+  "notes": "- **大幅提速并加固应用内在线更新下载**：\n  - 更新内置国内加速节点池为实测高速稳定节点（`edgeone.gh-proxy.org`、`cdn.gh-proxy.org`、`hk.gh-proxy.org`、`gh-proxy.com`），移除已失效的 `ghfast.top`。\n  - 修复测速明确失败的节点被误判为未测速备选线路、导致在唯一存活线路上触发低速切线而直接报错失败的问题，同时跳过已在热切池中失败的节点避免重复重连。",
   "installer": {
-    "name": "FormulaOCR-v1.6.4-Setup.exe",
-    "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.6.4/FormulaOCR-v1.6.4-Setup.exe",
-    "sha256": "7956d7e5b3d685e6c1e0ec49efdd4071a10835385bd7c271287b471c9c9208a8",
-    "size": 168749532
+    "name": "FormulaOCR-v1.6.5-Setup.exe",
+    "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.6.5/FormulaOCR-v1.6.5-Setup.exe",
+    "sha256": "cbe2eb0f4e0437d9b1752a47f095340a6dafcedd23705301b4acb343f8169037",
+    "size": 168751087
   },
   "patch": {
-    "name": "FormulaOCR-v1.6.4-Update.exe",
-    "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.6.4/FormulaOCR-v1.6.4-Update.exe",
-    "sha256": "dd376e1af42fe87c3845e7cb1001bcfd5002ae3b18fd6b99723046d05c9e70c5",
-    "size": 12814132
+    "name": "FormulaOCR-v1.6.5-Update.exe",
+    "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.6.5/FormulaOCR-v1.6.5-Update.exe",
+    "sha256": "e5b367b8ffd3c9aa3c2857f55e8f649803b3c8ef609947b78f0751b041b01056",
+    "size": 12815036
   }
 }

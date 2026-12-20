@@ -3,7 +3,7 @@
 ; 同时兼容自动迁移并清理 v1.2~v1.4 的旧用户级目录安装，绝不丢失用户配置与历史。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.3"
+  #define MyAppVersion "1.5.4"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "..\dist\FormulaOCR"

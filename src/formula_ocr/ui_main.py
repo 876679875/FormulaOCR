@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import threading
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -598,6 +599,9 @@ class UpdateDialog(QDialog):
         self._github_mirror = github_mirror
         self._dl_worker: _UpdateDownloadWorker | None = None
         self._cancelled = False
+        self._speed_sample_time = 0.0
+        self._speed_sample_bytes = 0
+        self._speed_text = ""
 
         self.setWindowTitle(f"发现新版本 v{info.version}")
         self.setMinimumWidth(480)
@@ -693,6 +697,9 @@ class UpdateDialog(QDialog):
             return
 
         self._cancelled = False
+        self._speed_sample_time = time.monotonic()
+        self._speed_sample_bytes = 0
+        self._speed_text = ""
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, 0)
         self.status_label.setVisible(True)
@@ -724,17 +731,35 @@ class UpdateDialog(QDialog):
     ) -> None:
         if self._cancelled or worker is not self._dl_worker:
             return
+        now = time.monotonic()
+        if current < self._speed_sample_bytes:
+            self._speed_sample_time = now
+            self._speed_sample_bytes = current
+            self._speed_text = ""
+        else:
+            dt = now - self._speed_sample_time
+            if dt >= 0.45:
+                delta = current - self._speed_sample_bytes
+                bps = delta / dt if dt > 0 else 0.0
+                if bps >= 1024 * 1024:
+                    self._speed_text = f" · {bps / (1024 * 1024):.1f} MB/s"
+                elif bps > 0:
+                    self._speed_text = f" · {bps / 1024:.0f} KB/s"
+                self._speed_sample_time = now
+                self._speed_sample_bytes = current
+
+        speed_suffix = self._speed_text if current > 0 and (total <= 0 or current < total) else ""
         if total > 0:
             self.progress_bar.setRange(0, 100)
             pct = max(0, min(100, int(current * 100 / total)))
             self.progress_bar.setValue(pct)
             self.status_label.setText(
-                f"{message} {_format_size(current, zero_as_unknown=False)} / {_format_size(total)} ({pct}%)"
+                f"{message} {_format_size(current, zero_as_unknown=False)} / {_format_size(total)} ({pct}%){speed_suffix}"
             )
         else:
             self.progress_bar.setRange(0, 0)
             self.status_label.setText(
-                f"{message} 已下载 {_format_size(current, zero_as_unknown=False)}"
+                f"{message} 已下载 {_format_size(current, zero_as_unknown=False)}{speed_suffix}"
             )
 
     def _on_download_done(self, worker: _UpdateDownloadWorker, file_path_str: str) -> None:

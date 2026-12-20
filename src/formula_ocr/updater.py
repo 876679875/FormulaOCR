@@ -10,11 +10,13 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Literal
 from urllib.parse import urlparse
+from urllib.request import getproxies
 
 import requests
 
@@ -38,7 +40,33 @@ _GITHUB_URL_PREFIXES = (
 
 _STRICT_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)$", re.IGNORECASE)
+_PARALLEL_MIN_BYTES = 4 * 1024 * 1024
+_PARALLEL_WORKERS = 4
+_SLOW_SPEED_WINDOW_SEC = 8.0
+_SLOW_SPEED_THRESHOLD_BPS = 120 * 1024  # 120 KB/s，低于此速度且有备选线路时自动切线
 _USER_AGENT = f"FormulaOCR/{__version__}"
+
+
+def has_system_proxy() -> bool:
+    """检测当前环境是否配置了 HTTP/HTTPS/SOCKS 系统代理或环境变量代理。"""
+    try:
+        proxies = getproxies()
+    except Exception:
+        return False
+    for key in ("https", "http", "all"):
+        val = str(proxies.get(key) or "").strip()
+        if val:
+            return True
+    return False
+
+
+def describe_download_source(url: str, raw_url: str) -> str:
+    """生成可读的下载线路简称（官方直连 / 镜像域名）。"""
+    if url == raw_url:
+        return "GitHub 官方"
+    host = urlparse(url).netloc or "加速镜像"
+    return host
 
 
 @dataclass(frozen=True)
@@ -153,8 +181,14 @@ def build_candidate_urls(
     github_mirror: str = "",
     *,
     allow_public_mirrors: bool = True,
+    prefer_direct: bool = False,
 ) -> list[str]:
-    """按「自定义 HTTPS 镜像 -> 内置镜像 -> 原始直连」生成去重后的候选下载地址列表。"""
+    """生成去重后的候选下载地址列表。
+
+    - 若用户显式填写了自定义 HTTPS 镜像，始终排第 1；
+    - prefer_direct=True（如检测到系统代理已开启）时，GitHub 官方直连优先于免费公共镜像；
+    - 否则按「内置国内镜像 -> GitHub 官方直连」排序。
+    """
     url = (raw_url or "").strip()
     if not url:
         return []
@@ -166,6 +200,8 @@ def build_candidate_urls(
         custom = _normalize_mirror_prefix(github_mirror)
         if custom:
             candidates.append(custom + url)
+        if prefer_direct:
+            candidates.append(url)
         if allow_public_mirrors:
             for mirror in DEFAULT_GITHUB_MIRRORS:
                 norm = _normalize_mirror_prefix(mirror)
@@ -513,6 +549,294 @@ def _safe_unlink(path: Path) -> None:
         pass
 
 
+def _probe_range_support(url: str, *, timeout: tuple[float, float] = (4.0, 6.0)) -> tuple[bool, str, int]:
+    """通过 2 字节 Range 请求探测节点是否支持并发分片下载、跳转最终 HTTPS 链接与总大小。"""
+    with requests.get(
+        url,
+        headers={"User-Agent": _USER_AGENT, "Range": "bytes=0-1"},
+        stream=True,
+        timeout=timeout,
+        allow_redirects=True,
+    ) as resp:
+        final_url = str(getattr(resp, "url", "") or url)
+        if final_url and not final_url.startswith("https://"):
+            raise RuntimeError("下载重定向至非 HTTPS 地址，已拒绝")
+        if resp.status_code not in (200, 206):
+            raise RuntimeError(f"HTTP {resp.status_code}")
+
+        content_type = (resp.headers.get("Content-Type") or "").lower()
+        if "text/html" in content_type:
+            raise RuntimeError("镜像返回了错误网页而非安装包")
+
+        head_bytes = b""
+        for chunk in resp.iter_content(chunk_size=1024):
+            if chunk:
+                head_bytes = chunk
+                break
+        if len(head_bytes) < 2 or not head_bytes.startswith(b"MZ"):
+            raise RuntimeError("下载内容不是有效的 Windows 安装程序")
+
+        if resp.status_code == 206:
+            cr = (resp.headers.get("Content-Range") or "").strip()
+            m = _CONTENT_RANGE_RE.match(cr)
+            if m:
+                total = int(m.group(3))
+                return True, final_url, total
+        try:
+            total = int(resp.headers.get("Content-Length") or 0)
+        except ValueError:
+            total = 0
+        return False, final_url, total
+
+
+def _download_parallel_chunks(
+    resolved_url: str,
+    *,
+    total: int,
+    part_path: Path,
+    source_label: str,
+    has_more_candidates: bool,
+    progress_cb: ProgressCallback | None,
+    cancel_event: threading.Event | None,
+    workers: int = _PARALLEL_WORKERS,
+) -> tuple[int, str]:
+    """使用多线程 Range 并发拉取独立分片文件，最后单遍顺序合并并计算 SHA-256。"""
+    num_parts = max(2, min(workers, total // (1024 * 1024) or 2))
+    chunk_size = (total + num_parts - 1) // num_parts
+    ranges: list[tuple[int, int, int]] = []
+    for i in range(num_parts):
+        start = i * chunk_size
+        if start >= total:
+            break
+        end = min(total - 1, start + chunk_size - 1)
+        ranges.append((i, start, end))
+
+    chunk_files = [part_path.with_name(f"{part_path.name}.seg{i}") for i, _, _ in ranges]
+    abort_event = threading.Event()
+    progress_lock = threading.Lock()
+    downloaded_total = 0
+    started_at = time.monotonic()
+    last_emit = 0.0
+
+    def _fetch_segment(seg_idx: int, start: int, end: int) -> None:
+        nonlocal downloaded_total, last_emit
+        expected_len = end - start + 1
+        seg_file = chunk_files[seg_idx]
+        with requests.get(
+            resolved_url,
+            headers={
+                "User-Agent": _USER_AGENT,
+                "Range": f"bytes={start}-{end}",
+            },
+            stream=True,
+            timeout=(12, 35),
+            allow_redirects=True,
+        ) as resp:
+            final_u = str(getattr(resp, "url", "") or resolved_url)
+            if final_u and not final_u.startswith("https://"):
+                raise RuntimeError("分片重定向至非 HTTPS 地址")
+            if resp.status_code != 206:
+                raise RuntimeError(f"分片请求返回 HTTP {resp.status_code}")
+
+            written = 0
+            with seg_file.open("wb") as fp:
+                for blk in resp.iter_content(chunk_size=128 * 1024):
+                    if cancel_event is not None and cancel_event.is_set():
+                        abort_event.set()
+                        raise RuntimeError("已取消下载")
+                    if abort_event.is_set():
+                        raise RuntimeError("并发分片已中止")
+                    if not blk:
+                        continue
+                    fp.write(blk)
+                    written += len(blk)
+                    now = time.monotonic()
+                    with progress_lock:
+                        downloaded_total += len(blk)
+                        cur = downloaded_total
+                        elapsed = now - started_at
+                        if (
+                            has_more_candidates
+                            and elapsed >= _SLOW_SPEED_WINDOW_SEC
+                            and (cur / elapsed) < _SLOW_SPEED_THRESHOLD_BPS
+                        ):
+                            abort_event.set()
+                            raise RuntimeError("当前节点下载过慢，自动切换更快线路")
+                        should_emit = (now - last_emit) >= 0.12 or cur >= total
+                        if should_emit:
+                            last_emit = now
+                    if should_emit and progress_cb:
+                        progress_cb(
+                            cur,
+                            total,
+                            f"正在下载（{source_label} · {len(ranges)}线程）...",
+                        )
+            if written != expected_len:
+                raise RuntimeError(f"分片 {seg_idx} 长度不完整（{written}/{expected_len}）")
+
+    try:
+        with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+            futures = [
+                pool.submit(_fetch_segment, idx, start, end)
+                for idx, start, end in ranges
+            ]
+            for fut in as_completed(futures):
+                try:
+                    fut.result()
+                except Exception:
+                    abort_event.set()
+                    raise
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("已取消下载")
+
+        if progress_cb:
+            progress_cb(total, total, "分片下载完成，正在合并并校验 SHA-256...")
+
+        hasher = hashlib.sha256()
+        merged_bytes = 0
+        first_checked = False
+        with part_path.open("wb") as out_fp:
+            for seg_file in chunk_files:
+                with seg_file.open("rb") as in_fp:
+                    for blk in iter(lambda: in_fp.read(1024 * 1024), b""):
+                        if not first_checked:
+                            first_checked = True
+                            if not blk.startswith(b"MZ"):
+                                raise RuntimeError("合并文件头无效")
+                        out_fp.write(blk)
+                        hasher.update(blk)
+                        merged_bytes += len(blk)
+        return merged_bytes, hasher.hexdigest().lower()
+    finally:
+        for seg_file in chunk_files:
+            _safe_unlink(seg_file)
+
+
+def _download_single_stream(
+    url: str,
+    *,
+    expected_size: int,
+    part_path: Path,
+    source_label: str,
+    has_more_candidates: bool,
+    progress_cb: ProgressCallback | None,
+    cancel_event: threading.Event | None,
+) -> tuple[int, str]:
+    """单连接流式下载（带 PE 头校验、低速自动切线与实时 SHA-256 计算）。"""
+    started_at = time.monotonic()
+    last_emit = 0.0
+    with requests.get(
+        url,
+        headers={"User-Agent": _USER_AGENT},
+        stream=True,
+        timeout=(12, 35),
+        allow_redirects=True,
+    ) as resp:
+        final_url = str(getattr(resp, "url", "") or url)
+        if final_url and not final_url.startswith("https://"):
+            raise RuntimeError("下载重定向至非 HTTPS 地址，已拒绝")
+        if resp.status_code != 200:
+            raise RuntimeError(f"HTTP {resp.status_code}")
+
+        content_type = (resp.headers.get("Content-Type") or "").lower()
+        if "text/html" in content_type:
+            raise RuntimeError("镜像返回了错误网页而非安装包")
+
+        try:
+            total = int(resp.headers.get("Content-Length") or expected_size or 0)
+        except ValueError:
+            total = expected_size
+
+        hasher = hashlib.sha256()
+        downloaded = 0
+        first_chunk_checked = False
+
+        with part_path.open("wb") as fp:
+            for chunk in resp.iter_content(chunk_size=128 * 1024):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError("已取消下载")
+                if not chunk:
+                    continue
+                if not first_chunk_checked:
+                    first_chunk_checked = True
+                    if not chunk.startswith(b"MZ"):
+                        raise RuntimeError("下载内容不是有效的 Windows 安装程序")
+                fp.write(chunk)
+                hasher.update(chunk)
+                downloaded += len(chunk)
+                now = time.monotonic()
+                elapsed = now - started_at
+                if (
+                    has_more_candidates
+                    and elapsed >= _SLOW_SPEED_WINDOW_SEC
+                    and (downloaded / elapsed) < _SLOW_SPEED_THRESHOLD_BPS
+                ):
+                    raise RuntimeError("当前节点下载过慢，自动切换更快线路")
+                if progress_cb and ((now - last_emit) >= 0.12 or (total > 0 and downloaded >= total)):
+                    last_emit = now
+                    progress_cb(downloaded, total, f"正在下载（{source_label}）...")
+
+    return downloaded, hasher.hexdigest().lower()
+
+
+def _rank_candidates_by_speed(
+    candidates: list[str],
+    *,
+    cancel_event: threading.Event | None = None,
+) -> list[tuple[str, tuple[bool, str, int] | None]]:
+    """并发用 2 字节 Range 探测候选节点；首个可用节点命中后最多宽限 0.6s 立即起跑，不傻等超时节点。"""
+    if len(candidates) <= 1:
+        return [(u, None) for u in candidates]
+
+    results: list[tuple[float, str, tuple[bool, str, int]]] = []
+    remaining: list[str] = []
+
+    def _probe_one(u: str) -> tuple[float, str, tuple[bool, str, int]]:
+        t0 = time.monotonic()
+        info = _probe_range_support(u, timeout=(3.5, 5.0))
+        return (time.monotonic() - t0, u, info)
+
+    pool = ThreadPoolExecutor(max_workers=min(len(candidates), 4))
+    future_map = {pool.submit(_probe_one, u): u for u in candidates}
+    pending = set(future_map.keys())
+    try:
+        from concurrent.futures import FIRST_COMPLETED, wait
+
+        grace_deadline: float | None = None
+        while pending:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("已取消下载")
+            wait_timeout = 0.25
+            if grace_deadline is not None:
+                left = grace_deadline - time.monotonic()
+                if left <= 0:
+                    break
+                wait_timeout = min(wait_timeout, left)
+            done, pending = wait(pending, timeout=wait_timeout, return_when=FIRST_COMPLETED)
+            for fut in done:
+                u = future_map[fut]
+                try:
+                    results.append(fut.result())
+                    if grace_deadline is None:
+                        grace_deadline = time.monotonic() + 0.6
+                except Exception:
+                    remaining.append(u)
+        for fut in pending:
+            remaining.append(future_map[fut])
+    finally:
+        # 后台未完成的慢探测线程不阻塞主下载起跑
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    results.sort(key=lambda item: item[0])
+    ordered: list[tuple[str, tuple[bool, str, int] | None]] = [
+        (u, info) for _elapsed, u, info in results
+    ]
+    for u in remaining:
+        ordered.append((u, None))
+    return ordered
+
+
 def download_update_asset(
     asset: UpdateAsset,
     *,
@@ -523,7 +847,7 @@ def download_update_asset(
     progress_cb: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> Path:
-    """下载安装包并进行目录边界保护、PE 文件头、大小与必填 SHA-256 完整性校验。"""
+    """并发测速择优线路 + 大文件 4 线程并发分片下载安装包，强制校验目录边界、PE 头、大小与 SHA-256。"""
     if cancel_event is not None and cancel_event.is_set():
         raise RuntimeError("已取消下载")
 
@@ -560,68 +884,80 @@ def download_update_asset(
                 progress_cb(cached_size, cached_size, "已校验本地缓存安装包")
             return final_path
 
+    has_custom_mirror = bool((github_mirror or "").strip())
+    prefer_direct = (not has_custom_mirror) and has_system_proxy()
     candidates = build_candidate_urls(
         asset.url,
         github_mirror=github_mirror,
         allow_public_mirrors=True,
+        prefer_direct=prefer_direct,
     )
 
+    # 未指定自定义镜像且文件 >= 4 MB 时并发竞速测速（同时适配系统代理、TUN 网卡与纯国内直连）
+    if not has_custom_mirror and len(candidates) > 1 and (asset.size == 0 or asset.size >= _PARALLEL_MIN_BYTES):
+        if progress_cb:
+            progress_cb(0, asset.size, "正在测速选择最快下载节点...")
+        ranked_entries = _rank_candidates_by_speed(candidates, cancel_event=cancel_event)
+    else:
+        ranked_entries = [(u, None) for u in candidates]
+
     last_error = "未知下载错误"
-    for idx, url in enumerate(candidates, start=1):
+    total_candidates = len(ranked_entries)
+    for idx, (url, probed_info) in enumerate(ranked_entries, start=1):
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError("已取消下载")
 
-        source_tag = f"线路 {idx}/{len(candidates)}"
+        has_more = idx < total_candidates
+        source_name = describe_download_source(url, asset.url)
+        source_tag = f"{source_name} {idx}/{total_candidates}"
         if progress_cb:
-            progress_cb(0, asset.size, f"正在连接下载节点（{source_tag}）...")
+            progress_cb(0, asset.size, f"正在连接 {source_tag}...")
 
         part_path = target_root / f"{safe_name}.{uuid.uuid4().hex[:8]}.part"
         try:
-            with requests.get(
-                url,
-                headers={"User-Agent": _USER_AGENT},
-                stream=True,
-                timeout=(12, 35),
-                allow_redirects=True,
-            ) as resp:
-                final_url = str(getattr(resp, "url", "") or url)
-                if final_url and not final_url.startswith("https://"):
-                    last_error = "下载重定向至非 HTTPS 地址，已拒绝"
-                    continue
+            downloaded = 0
+            actual_sha = ""
+            used_parallel = False
 
-                if resp.status_code != 200:
-                    last_error = f"HTTP {resp.status_code}"
-                    continue
-
-                content_type = (resp.headers.get("Content-Type") or "").lower()
-                if "text/html" in content_type:
-                    last_error = "镜像返回了错误网页而非安装包"
-                    continue
-
+            # 对 >= 4 MB 的安装包优先使用 4 线程分片并发拉取，失败自动降级单流
+            if asset.size == 0 or asset.size >= _PARALLEL_MIN_BYTES:
                 try:
-                    total = int(resp.headers.get("Content-Length") or asset.size or 0)
-                except ValueError:
-                    total = asset.size
+                    info_tuple = probed_info if probed_info is not None else _probe_range_support(url)
+                    can_range, resolved_url, probed_total = info_tuple
+                    size_matches = asset.size <= 0 or probed_total == asset.size
+                    if can_range and probed_total >= _PARALLEL_MIN_BYTES and size_matches:
+                        downloaded, actual_sha = _download_parallel_chunks(
+                            resolved_url,
+                            total=probed_total,
+                            part_path=part_path,
+                            source_label=source_tag,
+                            has_more_candidates=has_more,
+                            progress_cb=progress_cb,
+                            cancel_event=cancel_event,
+                        )
+                        used_parallel = True
+                except RuntimeError as exc:
+                    if "已取消下载" in str(exc) or "下载过慢" in str(exc):
+                        raise
+                    if any(
+                        tok in str(exc)
+                        for tok in ("非 HTTPS", "错误网页", "不是有效的 Windows 安装程序", "HTTP ")
+                    ):
+                        raise
+                    _safe_unlink(part_path)
+                except Exception:
+                    _safe_unlink(part_path)
 
-                hasher = hashlib.sha256()
-                downloaded = 0
-                first_chunk_checked = False
-
-                with part_path.open("wb") as fp:
-                    for chunk in resp.iter_content(chunk_size=128 * 1024):
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise RuntimeError("已取消下载")
-                        if not chunk:
-                            continue
-                        if not first_chunk_checked:
-                            first_chunk_checked = True
-                            if not chunk.startswith(b"MZ"):
-                                raise RuntimeError("下载内容不是有效的 Windows 安装程序")
-                        fp.write(chunk)
-                        hasher.update(chunk)
-                        downloaded += len(chunk)
-                        if progress_cb:
-                            progress_cb(downloaded, total, f"正在下载（{source_tag}）...")
+            if not used_parallel:
+                downloaded, actual_sha = _download_single_stream(
+                    url,
+                    expected_size=asset.size,
+                    part_path=part_path,
+                    source_label=source_tag,
+                    has_more_candidates=has_more,
+                    progress_cb=progress_cb,
+                    cancel_event=cancel_event,
+                )
 
             if cancel_event is not None and cancel_event.is_set():
                 _safe_unlink(part_path)
@@ -637,7 +973,6 @@ def download_update_asset(
                 last_error = f"安装包大小不匹配（预期 {asset.size} 字节，实际 {downloaded} 字节）"
                 continue
 
-            actual_sha = hasher.hexdigest().lower()
             if actual_sha != expected_sha:
                 _safe_unlink(part_path)
                 last_error = "安装包 SHA-256 校验不匹配，已拒绝安装并尝试下一线路"

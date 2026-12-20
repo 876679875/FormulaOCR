@@ -810,6 +810,89 @@ def test_updater_powershell_spawn_and_readme_changelog(tmp_path: Path) -> None:
     assert "Program Files" in notes_150
 
 
+def test_updater_proxy_routing_and_parallel_chunk_download(monkeypatch, tmp_path: Path) -> None:
+    import re as _re
+    import formula_ocr.updater as upd
+
+    raw_url = "https://github.com/876679875/FormulaOCR/releases/download/v1.5.4/FormulaOCR-v1.5.4-Update.exe"
+    # 系统代理开启时（prefer_direct=True），官方直连应排第 1，避免绕行限速公共站
+    direct_first = build_candidate_urls(raw_url, prefer_direct=True)
+    assert direct_first[0] == raw_url
+    assert len(direct_first) >= 2
+
+    # 显式填写自定义镜像时，即便 prefer_direct=True 也优先自定义镜像
+    custom_first = build_candidate_urls(
+        raw_url, github_mirror="https://my-cdn.example/", prefer_direct=True
+    )
+    assert custom_first[0] == f"https://my-cdn.example/{raw_url}"
+    assert custom_first[1] == raw_url
+
+    # 模拟 4 线程分片并发下载（缩小 _PARALLEL_MIN_BYTES 以便单测快速验证）
+    payload = b"MZ" + (b"FormulaOCR-Parallel-Chunk-Test-Data-" * 8000)
+    expected_sha = compute_sha256_bytes(payload)
+    monkeypatch.setattr(upd, "_PARALLEL_MIN_BYTES", 32 * 1024)
+    monkeypatch.setattr(upd, "has_system_proxy", lambda: True)
+
+    seen_ranges: list[str] = []
+
+    class RangeResp:
+        def __init__(self, status_code: int, data: bytes, headers: dict[str, str], url: str) -> None:
+            self.status_code = status_code
+            self._data = data
+            self.headers = headers
+            self.url = url
+
+        def iter_content(self, chunk_size: int = 8192):
+            for i in range(0, len(self._data), chunk_size):
+                yield self._data[i : i + chunk_size]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_get(url: str, headers=None, **kwargs):
+        rng = (headers or {}).get("Range", "")
+        seen_ranges.append(rng)
+        m = _re.match(r"^bytes=(\d+)-(\d+)$", rng)
+        assert m is not None
+        start, end = int(m.group(1)), int(m.group(2))
+        slice_bytes = payload[start : end + 1]
+        return RangeResp(
+            206,
+            slice_bytes,
+            {
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(len(slice_bytes)),
+                "Content-Range": f"bytes {start}-{end}/{len(payload)}",
+            },
+            "https://release-assets.githubusercontent.com/signed-v154",
+        )
+
+    monkeypatch.setattr("requests.get", fake_get)
+    progress_msgs: list[str] = []
+    out = download_update_asset(
+        UpdateAsset(
+            name="FormulaOCR-v1.5.4-Update.exe",
+            url=raw_url,
+            sha256=expected_sha,
+            size=len(payload),
+            kind="patch",
+        ),
+        version="1.5.4",
+        dest_dir=tmp_path,
+        progress_cb=lambda cur, tot, msg: progress_msgs.append(msg),
+    )
+    assert out.is_file()
+    assert out.read_bytes() == payload
+    assert compute_sha256(out) == expected_sha
+    # 1 次 bytes=0-1 探测 + >=2 次并发分片请求
+    assert seen_ranges[0] == "bytes=0-1"
+    assert len(seen_ranges) >= 3
+    assert any("线程" in m for m in progress_msgs)
+
+
 def compute_sha256_bytes(data: bytes) -> str:
     import hashlib
 

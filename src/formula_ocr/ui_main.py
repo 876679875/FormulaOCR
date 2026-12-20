@@ -1515,7 +1515,8 @@ class MainWindow(QMainWindow):
         )
         pf_layout = QVBoxLayout(preview_frame)
         pf_layout.setContentsMargins(2, 2, 2, 2)
-        self.preview_widget = LatexPreviewWidget(self)
+        self.preview_widget = LatexPreviewWidget(preview_frame)
+        self.preview_widget.setMinimumHeight(90)
         pf_layout.addWidget(self.preview_widget)
         preview_layout.addWidget(preview_frame, 1)
         work_splitter.addWidget(preview_box)
@@ -1574,6 +1575,7 @@ class MainWindow(QMainWindow):
         editor_layout.addLayout(export_bar)
 
         work_splitter.addWidget(editor_box)
+        work_splitter.setCollapsible(1, False)
         work_splitter.setSizes([190, 230, 220])
 
         # 状态栏
@@ -1625,6 +1627,7 @@ class MainWindow(QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+        self.preview_widget.check_health_after_restore()
 
     @property
     def is_shutting_down(self) -> bool:

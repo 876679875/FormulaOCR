@@ -2,7 +2,7 @@
 ; 与完整包一致使用管理员权限，默认自动定位已安装的 C:\Program Files\FormulaOCR 并覆盖 FormulaOCR.exe。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.2"
+  #define MyAppVersion "1.5.3"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "..\dist\FormulaOCR"
@@ -44,9 +44,10 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
 Source: "{#SourceDistDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDistDir}\_internal\assets\preview.qml"; DestDir: "{app}\_internal\assets"; Flags: ignoreversion
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 function PrepareToInstall(var NeedsRestart: Boolean): String;

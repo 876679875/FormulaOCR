@@ -9,14 +9,15 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
-# 强制使用 Windows 原生 Edge WebView2 后端，避免打包庞大的 QtWebEngine Chromium 内核
-os.environ.setdefault("QT_WEBVIEW_PLUGIN", "webview2")
+# 强制使用 Windows 原生 Edge WebView2 后端，避免被外部残留 QT_WEBVIEW_PLUGIN 污染
+os.environ["QT_WEBVIEW_PLUGIN"] = "webview2"
 
-from PySide6.QtCore import QCoreApplication, Qt
+from PySide6.QtCore import QCoreApplication, Qt, QtMsgType, qInstallMessageHandler
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication
 
+from .preview import append_preview_log
 from .storage import get_default_data_dir
 from .ui_main import MainWindow
 
@@ -125,12 +126,54 @@ def _apply_light_theme(app: QApplication) -> None:
     app.setPalette(palette)
 
 
+def _prepare_webview2_user_data_dir() -> Path | None:
+    """为 Edge WebView2 准备独立可写的用户数据目录，写探测失败自动回退到系统临时目录。"""
+    import tempfile
+
+    candidates = [
+        get_default_data_dir() / "webview2-v2",
+        Path(tempfile.gettempdir()) / "FormulaOCR-webview2",
+    ]
+    for folder in candidates:
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            probe = folder / f".wv2_probe_{os.getpid()}"
+            probe.write_bytes(b"ok")
+            probe.unlink(missing_ok=True)
+            return folder.resolve()
+        except OSError as exc:
+            append_preview_log("ERR", f"WebView2 UDF not writable ({folder}): {exc}")
+    return None
+
+
+def _install_qt_log_handler() -> None:
+    """将 Qt 底层 WebView2 / QML / RHI 警告与错误记录进 preview.log，便于异机定位。"""
+    keywords = ("webview", "qml", "rhi", "d3d", "opengl", "scenegraph", "quick", "edge")
+
+    def _handler(msg_type: QtMsgType, _context, message: str) -> None:
+        text = str(message or "").strip()
+        if not text:
+            return
+        low = text.lower()
+        if msg_type == QtMsgType.QtFatalMsg:
+            append_preview_log("QT_FATAL", text)
+        elif msg_type == QtMsgType.QtCriticalMsg:
+            append_preview_log("QT_CRIT", text)
+        elif msg_type == QtMsgType.QtWarningMsg and any(k in low for k in keywords):
+            append_preview_log("QT_WARN", text)
+
+    qInstallMessageHandler(_handler)
+
+
 def main() -> int:
     try:
-        # 将 Edge WebView2 缓存统一收纳到 data/webview2 下，不污染安装目录
-        webview_cache = get_default_data_dir() / "webview2"
-        webview_cache.mkdir(parents=True, exist_ok=True)
-        os.environ.setdefault("WEBVIEW2_USER_DATA_FOLDER", str(webview_cache))
+        _install_qt_log_handler()
+        # 强制覆盖可能存在的外部错误 WEBVIEW2_USER_DATA_FOLDER，避免指向只读/损坏目录
+        udf = _prepare_webview2_user_data_dir()
+        if udf is not None:
+            os.environ["WEBVIEW2_USER_DATA_FOLDER"] = str(udf)
+        else:
+            os.environ.pop("WEBVIEW2_USER_DATA_FOLDER", None)
 
         QCoreApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
         QApplication.setHighDpiScaleFactorRoundingPolicy(

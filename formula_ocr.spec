@@ -24,17 +24,25 @@ datas = [
     (str(project_root / "assets" / "app_icon.png"), "assets"),
 ]
 
-# 确保打包 PySide6 原生 Edge WebView2 插件与 QtWebView QML 模块
+# 强制确保打包 PySide6 原生 Edge WebView2 插件、QtWebView QML 模块及图形兼容 DLL
 webview2_plugin = pyside_dir / "plugins" / "webview" / "qtwebview_webview2.dll"
-binaries = [
-    *collect_dynamic_libs("onnxruntime"),
-]
-if webview2_plugin.is_file():
-    binaries.append((str(webview2_plugin), "PySide6/plugins/webview"))
+if not webview2_plugin.is_file():
+    raise RuntimeError(f"缺少 PySide6 Edge WebView2 插件：{webview2_plugin}")
 
 qtwebview_qml = pyside_dir / "qml" / "QtWebView"
-if qtwebview_qml.is_dir():
-    datas.append((str(qtwebview_qml), "PySide6/qml/QtWebView"))
+if not (qtwebview_qml / "qmldir").is_file():
+    raise RuntimeError(f"缺少 QtWebView QML 模块：{qtwebview_qml}")
+
+binaries = [
+    *collect_dynamic_libs("onnxruntime"),
+    (str(webview2_plugin), "PySide6/plugins/webview"),
+]
+for gfx_dll in ("d3dcompiler_47.dll", "opengl32sw.dll"):
+    gfx_path = pyside_dir / gfx_dll
+    if gfx_path.is_file():
+        binaries.append((str(gfx_path), "PySide6"))
+
+datas.append((str(qtwebview_qml), "PySide6/qml/QtWebView"))
 
 hiddenimports = [
     "onnxruntime.capi._pybind_state",
@@ -184,8 +192,6 @@ def _should_keep_entry(dest_name: str) -> bool:
             "qmltooling/",
             "qtvirtualkeyboardplugin",
             "hf_xet",
-            "opengl32sw.dll",
-            "d3dcompiler_47.dll",
             "pil/_avif",
         )
     ):

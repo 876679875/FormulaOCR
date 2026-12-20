@@ -3,7 +3,7 @@
 ; 同时兼容自动迁移并清理 v1.2~v1.4 的旧用户级目录安装，绝不丢失用户配置与历史。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.5.2"
+  #define MyAppVersion "1.5.3"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "..\dist\FormulaOCR"
@@ -68,7 +68,7 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFile
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 function GetDefaultDir(Param: String): String;
@@ -106,7 +106,9 @@ begin
           DstPath := AddBackslash(DstDir) + FindRec.Name;
           if (FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
           begin
-            CopyDirectoryRecursive(SrcPath, DstPath);
+            // 跳过旧版浏览器缓存目录，避免将锁文件或损坏 Profile 迁移到新目录
+            if (CompareText(FindRec.Name, 'webview2') <> 0) and (CompareText(FindRec.Name, 'webview2-v2') <> 0) then
+              CopyDirectoryRecursive(SrcPath, DstPath);
           end
           else if not FileExists(DstPath) then
           begin

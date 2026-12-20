@@ -56,7 +56,7 @@ def _migrate_legacy_data_if_needed(src_dir: Path, dst_dir: Path) -> None:
         return
     try:
         for item in src_dir.iterdir():
-            if item.name == "webview2":
+            if item.name in ("webview2", "webview2-v2"):
                 continue
             target = dst_dir / item.name
             if item.is_dir():

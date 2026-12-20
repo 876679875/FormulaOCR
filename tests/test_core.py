@@ -676,9 +676,10 @@ def test_codex_stability_and_latex_regressions(monkeypatch, tmp_path: Path) -> N
     assert list(store.images_dir.glob("*.png")) == []
 
 
-def test_webview2_preview_self_contained_katex_html() -> None:
+def test_webview2_preview_self_contained_katex_html(tmp_path: Path) -> None:
     from formula_ocr.preview import (
         build_self_contained_katex_html,
+        export_formula_preview_html,
         resolve_katex_dir,
         resolve_preview_qml,
     )
@@ -686,6 +687,10 @@ def test_webview2_preview_self_contained_katex_html() -> None:
     katex_dir = resolve_katex_dir()
     qml_path = resolve_preview_qml()
     assert qml_path.is_file()
+    qml_text = qml_path.read_text(encoding="utf-8")
+    assert "signal jsResult(" in qml_text
+    assert "function evalJs(reqId, code)" in qml_text
+
     html = build_self_contained_katex_html(katex_dir)
     raw_bytes = html.encode("utf-8")
     # 必须严格低于 WebView2 NavigateToString 2 MB 上限
@@ -693,6 +698,20 @@ def test_webview2_preview_self_contained_katex_html() -> None:
     assert "data:font/woff2;base64," in html
     assert "window.__renderLatex" in html
     assert "url(fonts/" not in html
+
+    # 验证离线浏览器兜底预览 HTML 导出（含 </script> 转义防脚本注入）
+    exported = export_formula_preview_html(
+        katex_dir,
+        r"\frac{a}{b}</script><img src=x onerror=alert(1)>",
+        display_mode=True,
+        dest_file=tmp_path / "fallback.html",
+    )
+    assert exported.is_file()
+    exported_text = exported.read_text(encoding="utf-8")
+    assert r"\\frac{a}{b}" in exported_text
+    assert "</script><img" not in exported_text
+    assert r"\u003c/script\u003e" in exported_text
+    assert "DOMContentLoaded" in exported_text
 
 
 def test_online_presets_and_error_classification(monkeypatch) -> None:

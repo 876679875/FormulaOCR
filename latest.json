@@ -1,19 +1,19 @@
 {
-  "version": "1.6.2",
-  "tag": "v1.6.2",
+  "version": "1.6.4",
+  "tag": "v1.6.4",
   "runtime_revision": 6,
-  "release_url": "https://github.com/876679875/FormulaOCR/releases/tag/v1.6.2",
-  "notes": "- **修复高根号、高括号、双竖线范数与长箭头在 Qt 原生矢量预览中断线的问题**：\n  - MathJax 在渲染大型可拉伸符号（如 `\\sqrt`、多行 `\\begin{cases}`、高矩阵括号、`\\left\\|...\\right\\|`、`\\xrightarrow`、`\\overbrace`）时会生成嵌套 `<svg>` 延伸段，而 `QtSvg` 不渲染嵌套 `<svg>`。\n  - 新增嵌套 `<svg>` 拍平与路径坐标裁剪算法，将拉伸段精确转换为父坐标系平面 `<path>`，高根号与大定界符无缝连续、无溢出。\n- **优化新公式识别中的界面状态**：输入新公式开始识别时立即清空下方的公式预览区与 LaTeX 代码框，并显示加载中提示，避免识别完成前仍残留上一张公式内容导致误读或误复制。",
+  "release_url": "https://github.com/876679875/FormulaOCR/releases/tag/v1.6.4",
+  "notes": "- **识别历史支持多选与批量操作**：\n  - 支持 `Ctrl` 逐条多选、`Shift` 区间连选、`Ctrl+A` 全选以及按 `Delete` 键一键删除选中记录。\n  - 多选 2 条及以上时自动显示已选数量与「删除(N)」按钮，右键菜单支持批量复制纯 LaTeX、`$...$`、`$$...$$`、`equation` 与批量删除。\n- **修复高根号顶部横线双重重影感**：将高根号拐角与右侧顶梁合并为单一闭合矢量路径，消除粗细台阶与接缝。\n- **美化更新弹窗日志排版**：更新说明改为分层富文本展示（自动渲染粗体、行内代码徽章与两级列表），移除原始 Markdown 符号与蓝色焦点框。",
   "installer": {
-    "name": "FormulaOCR-v1.6.2-Setup.exe",
-    "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.6.2/FormulaOCR-v1.6.2-Setup.exe",
-    "sha256": "c6faf84048f61053547e18b9ae3fa984c9557c47783bc02c9e379f78c611ac2d",
-    "size": 168743160
+    "name": "FormulaOCR-v1.6.4-Setup.exe",
+    "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.6.4/FormulaOCR-v1.6.4-Setup.exe",
+    "sha256": "7956d7e5b3d685e6c1e0ec49efdd4071a10835385bd7c271287b471c9c9208a8",
+    "size": 168749532
   },
   "patch": {
-    "name": "FormulaOCR-v1.6.2-Update.exe",
-    "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.6.2/FormulaOCR-v1.6.2-Update.exe",
-    "sha256": "5ea86c257215e39fe743424a464c4bfc1f18e00d8431da527b0d7327f7a19c2b",
-    "size": 12806660
+    "name": "FormulaOCR-v1.6.4-Update.exe",
+    "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.6.4/FormulaOCR-v1.6.4-Update.exe",
+    "sha256": "dd376e1af42fe87c3845e7cb1001bcfd5002ae3b18fd6b99723046d05c9e70c5",
+    "size": 12814132
   }
 }

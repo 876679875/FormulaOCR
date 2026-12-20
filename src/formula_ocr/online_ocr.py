@@ -40,53 +40,129 @@ class ApiProviderPreset:
     label: str
     base_url: str
     default_model: str
+    recommended_models: tuple[str, ...] = ()
+    protocol: Literal["openai", "anthropic"] = "openai"
 
 
-# 常见 OpenAI 视觉兼容服务商预设（DeepSeek deepseek-flash 作为首选默认）
+REASONING_EFFORT_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("default", "默认（由模型自动决定）"),
+    ("none", "关闭思考（速度最快）"),
+    ("low", "低（轻度推理核验）"),
+    ("medium", "中（复杂公式均衡）"),
+    ("high", "高（深度推理纠错）"),
+)
+
+_VALID_REASONING_EFFORTS = {code for code, _ in REASONING_EFFORT_OPTIONS}
+_ANTHROPIC_VERSION = "2023-06-01"
+
+# 按综合智力梯度排序，DeepSeek 固定首位；各服务商默认均选用最新快速多模态/视觉模型
 ONLINE_API_PRESETS: tuple[ApiProviderPreset, ...] = (
     ApiProviderPreset(
         id="deepseek",
         label="DeepSeek（推荐首选）",
         base_url="https://api.deepseek.com",
         default_model="deepseek-flash",
+        recommended_models=("deepseek-flash", "deepseek-v4-pro"),
+    ),
+    ApiProviderPreset(
+        id="claude",
+        label="Anthropic Claude",
+        base_url="https://api.anthropic.com/v1",
+        default_model="claude-haiku-5-5",
+        recommended_models=("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"),
+        protocol="anthropic",
+    ),
+    ApiProviderPreset(
+        id="gemini",
+        label="Google Gemini",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        default_model="gemini-3.8-flash",
+        recommended_models=("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"),
+    ),
+    ApiProviderPreset(
+        id="openai",
+        label="OpenAI",
+        base_url="https://api.openai.com/v1",
+        default_model="gpt-6-luna",
+        recommended_models=("gpt-6-luna", "gpt-6.1-terra", "gpt-5.4-mini"),
     ),
     ApiProviderPreset(
         id="dashscope",
         label="阿里云百炼（通义千问）",
         base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
-        default_model="qwen-vl-max-latest",
+        default_model="qwen3.8-flash",
+        recommended_models=("qwen3.8-flash", "qwen3.6-flash", "qwen3-vl-plus", "qwen4-max"),
+    ),
+    ApiProviderPreset(
+        id="kimi",
+        label="月之暗面 Kimi",
+        base_url="https://api.moonshot.cn/v1",
+        default_model="kimi-k3.1-pro-highspeed",
+        recommended_models=("kimi-k3.1-pro-highspeed", "kimi-k3.1-pro"),
     ),
     ApiProviderPreset(
         id="bigmodel",
-        label="智谱 BigModel",
+        label="智谱 BigModel（GLM）",
         base_url="https://open.bigmodel.cn/api/paas/v4",
-        default_model="glm-4v-flash",
+        default_model="glm-5.3-flash",
+        recommended_models=("glm-5.3-flash", "glm-4.6v-flash"),
+    ),
+    ApiProviderPreset(
+        id="volcengine",
+        label="火山方舟（豆包）",
+        base_url="https://ark.cn-beijing.volces.com/api/v3",
+        default_model="doubao-seed-2-0-lite",
+        recommended_models=("doubao-seed-2-0-lite", "doubao-seed-2-0-mini", "doubao-seed-1.6-flash"),
+    ),
+    ApiProviderPreset(
+        id="hunyuan",
+        label="腾讯混元（Hunyuan）",
+        base_url="https://api.hunyuan.cloud.tencent.com/v1",
+        default_model="hy4-flash",
+        recommended_models=("hy4-flash", "hunyuan-turbos-vision", "hy4"),
+    ),
+    ApiProviderPreset(
+        id="openrouter",
+        label="OpenRouter（多模型聚合）",
+        base_url="https://openrouter.ai/api/v1",
+        default_model="google/gemini-3.8-flash",
+        recommended_models=(
+            "google/gemini-3.8-flash",
+            "anthropic/claude-haiku-5-5",
+            "openai/gpt-6-luna",
+        ),
     ),
     ApiProviderPreset(
         id="siliconflow",
         label="硅基流动 SiliconFlow",
         base_url="https://api.siliconflow.cn/v1",
-        default_model="Qwen/Qwen2.5-VL-72B-Instruct",
-    ),
-    ApiProviderPreset(
-        id="openai",
-        label="OpenAI 官方",
-        base_url="https://api.openai.com/v1",
-        default_model="gpt-4o-mini",
-    ),
-    ApiProviderPreset(
-        id="openrouter",
-        label="OpenRouter",
-        base_url="https://openrouter.ai/api/v1",
-        default_model="openai/gpt-4o-mini",
+        default_model="Qwen/Qwen3-VL-32B-Instruct",
+        recommended_models=("Qwen/Qwen3-VL-32B-Instruct", "Qwen/Qwen2.5-VL-72B-Instruct"),
     ),
     ApiProviderPreset(
         id="custom",
-        label="自定义 OpenAI 兼容接口",
+        label="自定义兼容接口",
         base_url="",
         default_model="",
+        recommended_models=(),
     ),
 )
+
+
+def get_preset_by_id(preset_id: str) -> ApiProviderPreset | None:
+    target = (preset_id or "").strip().lower()
+    for preset in ONLINE_API_PRESETS:
+        if preset.id == target:
+            return preset
+    return None
+
+
+def is_anthropic_endpoint(base_url: str) -> bool:
+    """判断接口是否应使用 Anthropic 原生 Messages API（/v1/messages + x-api-key）。"""
+    clean = (base_url or "").strip().rstrip("/").lower()
+    if not clean:
+        return False
+    return "api.anthropic.com" in clean or clean.endswith("/messages")
 
 
 class OnlineOCRError(RuntimeError):
@@ -116,16 +192,26 @@ def detect_preset_id(base_url: str) -> str:
             return preset.id
     if "deepseek.com" in clean:
         return "deepseek"
-    if "dashscope.aliyuncs.com" in clean:
-        return "dashscope"
-    if "bigmodel.cn" in clean:
-        return "bigmodel"
-    if "siliconflow" in clean:
-        return "siliconflow"
+    if "anthropic.com" in clean:
+        return "claude"
+    if "generativelanguage.googleapis.com" in clean:
+        return "gemini"
     if "openai.com" in clean:
         return "openai"
+    if "dashscope.aliyuncs.com" in clean:
+        return "dashscope"
+    if "moonshot.cn" in clean or "moonshot.ai" in clean:
+        return "kimi"
+    if "bigmodel.cn" in clean:
+        return "bigmodel"
+    if "volces.com" in clean:
+        return "volcengine"
+    if "hunyuan.cloud.tencent.com" in clean:
+        return "hunyuan"
     if "openrouter.ai" in clean:
         return "openrouter"
+    if "siliconflow" in clean:
+        return "siliconflow"
     return "custom"
 
 
@@ -271,16 +357,27 @@ _SYSTEM_PROMPT = (
 # 视觉/多模态模型关键词优先级（分值越高越优先推荐）
 _VISION_KEYWORDS: tuple[tuple[str, int], ...] = (
     ("deepseek-flash", 100),
-    ("vision", 90),
-    ("-vl", 88),
-    ("vl-", 88),
-    ("4v", 85),
+    ("gemini-3.8-flash", 98),
+    ("claude-haiku-5", 96),
+    ("claude-sonnet-5", 95),
+    ("gpt-6-luna", 95),
+    ("gpt-6.1-terra", 94),
+    ("qwen3.8-flash", 93),
+    ("kimi-k3", 92),
+    ("glm-5.3-flash", 91),
+    ("doubao-seed-2", 91),
+    ("hy4-flash", 90),
+    ("vision", 88),
+    ("-vl", 86),
+    ("vl-", 86),
+    ("4v", 84),
     ("4o", 82),
     ("ocr", 80),
-    ("flash", 75),
-    ("gemini", 70),
-    ("claude-3", 65),
-    ("claude-4", 65),
+    ("flash", 78),
+    ("gemini", 74),
+    ("claude-", 72),
+    ("gpt-5", 70),
+    ("gpt-6", 70),
     ("pixtral", 60),
     ("internvl", 60),
 )
@@ -315,23 +412,97 @@ def rank_vision_models(model_ids: list[str]) -> list[str]:
 
 
 def infer_default_model(base_url: str) -> str:
-    """根据常见服务商 Base URL 推断默认视觉模型名。"""
-    low = (base_url or "").strip().lower()
-    if "deepseek.com" in low:
-        return "deepseek-flash"
-    if "dashscope.aliyuncs.com" in low:
-        return "qwen-vl-max-latest"
-    if "bigmodel.cn" in low:
-        return "glm-4v-flash"
-    if "siliconflow" in low:
-        return "Qwen/Qwen2.5-VL-72B-Instruct"
-    if "openai.com" in low:
-        return "gpt-4o-mini"
-    if "openrouter.ai" in low:
-        return "openai/gpt-4o-mini"
-    if "generativelanguage.googleapis.com" in low:
-        return "gemini-2.5-flash"
+    """根据常见服务商 Base URL 推断默认最新快速视觉模型名。"""
+    preset_id = detect_preset_id(base_url)
+    preset = get_preset_by_id(preset_id)
+    if preset is not None and preset.default_model:
+        return preset.default_model
     return ""
+
+
+def _normalize_reasoning_effort(effort: str) -> str:
+    clean = (effort or "default").strip().lower()
+    return clean if clean in _VALID_REASONING_EFFORTS else "default"
+
+
+def _build_anthropic_messages_endpoint(base_url: str) -> str:
+    clean = (base_url or "").strip().rstrip("/")
+    if clean.endswith("/messages"):
+        return clean
+    if clean.endswith("/v1"):
+        return f"{clean}/messages"
+    return f"{clean}/v1/messages"
+
+
+def _apply_openai_reasoning_params(payload: dict, base_url: str, effort: str) -> list[str]:
+    """按服务商规范注入思考强度参数，返回新增的参数键列表（便于 400 不支持时回退移除）。"""
+    norm = _normalize_reasoning_effort(effort)
+    if norm == "default":
+        return []
+
+    low_url = (base_url or "").strip().lower()
+    added: list[str] = []
+    if norm == "none":
+        if "dashscope.aliyuncs.com" in low_url:
+            payload["enable_thinking"] = False
+            added.append("enable_thinking")
+        elif any(h in low_url for h in ("deepseek.com", "bigmodel.cn", "volces.com")):
+            payload["thinking"] = {"type": "disabled"}
+            added.append("thinking")
+        else:
+            payload["reasoning_effort"] = "none"
+            added.append("reasoning_effort")
+        return added
+
+    # low / medium / high
+    payload["reasoning_effort"] = norm
+    added.append("reasoning_effort")
+    if "dashscope.aliyuncs.com" in low_url:
+        payload["enable_thinking"] = True
+        added.append("enable_thinking")
+    elif any(h in low_url for h in ("deepseek.com", "bigmodel.cn", "volces.com")):
+        payload["thinking"] = {"type": "enabled"}
+        added.append("thinking")
+    return added
+
+
+def _apply_anthropic_reasoning_params(payload: dict, effort: str) -> list[str]:
+    """按 Anthropic Messages API 规范注入 adaptive thinking 与 output_config.effort。"""
+    norm = _normalize_reasoning_effort(effort)
+    if norm == "default":
+        return []
+    added: list[str] = []
+    if norm == "none":
+        payload["thinking"] = {"type": "disabled"}
+        added.append("thinking")
+        return added
+
+    payload["thinking"] = {"type": "adaptive"}
+    payload["output_config"] = {"effort": norm}
+    added.extend(["thinking", "output_config"])
+    # 开启思考模式时需放大 max_tokens 且避免强制 temperature=0 引发兼容冲突
+    payload["max_tokens"] = max(int(payload.get("max_tokens") or 0), 4096)
+    payload.pop("temperature", None)
+    return added
+
+
+def _is_reasoning_param_rejected(status_code: int, body_text: str) -> bool:
+    if status_code != 400:
+        return False
+    low = (body_text or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "reasoning_effort",
+            "thinking",
+            "enable_thinking",
+            "output_config",
+            "effort",
+            "unrecognized",
+            "unknown parameter",
+            "extra inputs are not permitted",
+        )
+    )
 
 
 def test_online_connection(
@@ -351,21 +522,34 @@ def test_online_connection(
         models = fetch_available_models(clean_url, clean_key, timeout=min(timeout, 12))
         target_model = models[0]
 
-    endpoint = (
-        clean_url
-        if clean_url.endswith("/chat/completions")
-        else f"{clean_url}/chat/completions"
-    )
-    payload = {
-        "model": target_model,
-        "max_tokens": 1,
-        "temperature": 0.0,
-        "messages": [{"role": "user", "content": "1"}],
-    }
-    headers = {
-        "Authorization": f"Bearer {clean_key}",
-        "Content-Type": "application/json",
-    }
+    if is_anthropic_endpoint(clean_url):
+        endpoint = _build_anthropic_messages_endpoint(clean_url)
+        payload = {
+            "model": target_model,
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "1"}],
+        }
+        headers = {
+            "x-api-key": clean_key,
+            "anthropic-version": _ANTHROPIC_VERSION,
+            "Content-Type": "application/json",
+        }
+    else:
+        endpoint = (
+            clean_url
+            if clean_url.endswith("/chat/completions")
+            else f"{clean_url}/chat/completions"
+        )
+        payload = {
+            "model": target_model,
+            "max_tokens": 1,
+            "temperature": 0.0,
+            "messages": [{"role": "user", "content": "1"}],
+        }
+        headers = {
+            "Authorization": f"Bearer {clean_key}",
+            "Content-Type": "application/json",
+        }
 
     t0 = time.perf_counter()
     try:
@@ -382,12 +566,13 @@ def test_online_connection(
 
 def _build_models_endpoints(base_url: str) -> list[str]:
     clean = base_url.strip().rstrip("/")
-    if clean.endswith("/chat/completions"):
-        clean = clean[: -len("/chat/completions")]
+    for suffix in ("/chat/completions", "/messages"):
+        if clean.endswith(suffix):
+            clean = clean[: -len(suffix)]
     if clean.endswith("/models"):
         return [clean]
     candidates = [f"{clean}/models"]
-    if not clean.endswith("/v1") and not clean.endswith("/v4"):
+    if not clean.endswith(("/v1", "/v3", "/v4", "/openai")):
         candidates.append(f"{clean}/v1/models")
     return candidates
 
@@ -397,11 +582,18 @@ def fetch_available_models(
     api_key: str,
     timeout: int = 12,
 ) -> list[str]:
-    """调用 OpenAI 兼容 /models 接口拉取可用模型，并按视觉能力排序。"""
+    """调用 OpenAI 或 Anthropic 兼容 /models 接口拉取可用模型，并按视觉能力排序。"""
     if not base_url.strip() or not api_key.strip():
         raise ValueError("请先填写 API Base URL 和 API Key")
 
-    headers = {"Authorization": f"Bearer {api_key.strip()}"}
+    if is_anthropic_endpoint(base_url):
+        headers = {
+            "x-api-key": api_key.strip(),
+            "anthropic-version": _ANTHROPIC_VERSION,
+        }
+    else:
+        headers = {"Authorization": f"Bearer {api_key.strip()}"}
+
     last_err = ""
     for url in _build_models_endpoints(base_url):
         try:
@@ -428,7 +620,7 @@ def fetch_available_models(
 
 
 class OnlineFormulaOCR:
-    """调用 OpenAI 兼容的视觉大模型 API 识别数学公式。"""
+    """调用 OpenAI / Anthropic 视觉大模型 API 识别数学公式（支持可调思考强度）。"""
 
     def __init__(
         self,
@@ -436,10 +628,12 @@ class OnlineFormulaOCR:
         api_key: str,
         model: str = "",
         timeout: int = 25,
+        reasoning_effort: str = "default",
     ) -> None:
         self.base_url = str(base_url or "").strip().rstrip("/")
         self.api_key = str(api_key or "").strip()
         self.model = str(model or "").strip()
+        self.reasoning_effort = _normalize_reasoning_effort(reasoning_effort)
         try:
             self.timeout = max(5, int(timeout))
         except (TypeError, ValueError):
@@ -450,6 +644,8 @@ class OnlineFormulaOCR:
         return bool(self.base_url and self.api_key)
 
     def _build_endpoint(self) -> str:
+        if is_anthropic_endpoint(self.base_url):
+            return _build_anthropic_messages_endpoint(self.base_url)
         if self.base_url.endswith("/chat/completions"):
             return self.base_url
         return f"{self.base_url}/chat/completions"
@@ -475,6 +671,26 @@ class OnlineFormulaOCR:
             return self.model
         raise ValueError("未能自动识别模型名称，请在设置中点击「自动获取」或手动填写视觉模型名")
 
+    def _post_with_reasoning_fallback(
+        self,
+        endpoint: str,
+        headers: dict[str, str],
+        payload: dict,
+        reasoning_keys: list[str],
+    ) -> requests.Response:
+        try:
+            resp = requests.post(endpoint, headers=headers, json=payload, timeout=self.timeout)
+        except Exception as exc:
+            raise classify_request_exception(exc, self.timeout) from exc
+
+        if reasoning_keys and _is_reasoning_param_rejected(resp.status_code, resp.text):
+            retry_payload = {k: v for k, v in payload.items() if k not in reasoning_keys}
+            try:
+                resp = requests.post(endpoint, headers=headers, json=retry_payload, timeout=self.timeout)
+            except Exception as exc:
+                raise classify_request_exception(exc, self.timeout) from exc
+        return resp
+
     def recognize(
         self,
         image: Image.Image,
@@ -487,7 +703,12 @@ class OnlineFormulaOCR:
         model_name = self._resolve_model_name(progress_cb=progress_cb)
 
         if progress_cb:
-            progress_cb(f"正在调用在线高精度模型（{model_name}）识别...")
+            effort_suffix = (
+                f" · 思考:{self.reasoning_effort}"
+                if self.reasoning_effort != "default"
+                else ""
+            )
+            progress_cb(f"正在调用在线高精度模型（{model_name}{effort_suffix}）识别...")
 
         processed, inverted = preprocess_formula_image(
             image, auto_invert_dark=True, trim_whitespace=True, pad=12
@@ -496,74 +717,118 @@ class OnlineFormulaOCR:
         processed.save(bio, format="PNG")
         b64_png = base64.b64encode(bio.getvalue()).decode("ascii")
 
-        payload = {
-            "model": model_name,
-            "temperature": 0.0,
-            "messages": [
-                {"role": "system", "content": _SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": "请精准识别这张图片中的数学公式并输出纯 LaTeX 代码。",
-                        },
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/png;base64,{b64_png}"},
-                        },
-                    ],
-                },
-            ],
-        }
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
+        use_anthropic = is_anthropic_endpoint(self.base_url)
+        endpoint = self._build_endpoint()
+
+        if use_anthropic:
+            payload: dict = {
+                "model": model_name,
+                "max_tokens": 2048,
+                "temperature": 0.0,
+                "system": _SYSTEM_PROMPT,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": "image/png",
+                                    "data": b64_png,
+                                },
+                            },
+                            {
+                                "type": "text",
+                                "text": "请精准识别这张图片中的数学公式并输出纯 LaTeX 代码。",
+                            },
+                        ],
+                    }
+                ],
+            }
+            reasoning_keys = _apply_anthropic_reasoning_params(payload, self.reasoning_effort)
+            headers = {
+                "x-api-key": self.api_key,
+                "anthropic-version": _ANTHROPIC_VERSION,
+                "Content-Type": "application/json",
+            }
+        else:
+            payload = {
+                "model": model_name,
+                "temperature": 0.0,
+                "messages": [
+                    {"role": "system", "content": _SYSTEM_PROMPT},
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "请精准识别这张图片中的数学公式并输出纯 LaTeX 代码。",
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/png;base64,{b64_png}"},
+                            },
+                        ],
+                    },
+                ],
+            }
+            reasoning_keys = _apply_openai_reasoning_params(
+                payload, self.base_url, self.reasoning_effort
+            )
+            headers = {
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            }
 
         t0 = time.perf_counter()
-        try:
-            resp = requests.post(
-                self._build_endpoint(),
-                headers=headers,
-                json=payload,
-                timeout=self.timeout,
-            )
-        except Exception as exc:
-            raise classify_request_exception(exc, self.timeout) from exc
+        resp = self._post_with_reasoning_fallback(endpoint, headers, payload, reasoning_keys)
         elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
 
         if resp.status_code != 200:
             raise classify_http_error(resp.status_code, resp.text, resp.reason)
 
         data = resp.json()
-        choices = data.get("choices") or []
-        if not choices:
-            raise RuntimeError("在线接口未返回有效 choices")
-
-        first_choice = choices[0] if isinstance(choices[0], dict) else {}
-        message = first_choice.get("message")
-        if not isinstance(message, dict):
-            raise RuntimeError("在线接口返回缺少有效的 message 对象")
-
-        msg_content = message.get("content")
-        if msg_content is None:
-            refusal = str(message.get("refusal") or "").strip()
-            detail = f"（{refusal}）" if refusal else ""
-            raise RuntimeError(f"在线模型未返回有效公式文本{detail}")
-        if isinstance(msg_content, str):
-            raw_text = msg_content.strip()
-        elif isinstance(msg_content, list):
+        if use_anthropic:
+            blocks = data.get("content")
+            if not isinstance(blocks, list) or not blocks:
+                raise RuntimeError("Anthropic 接口未返回有效 content 内容块")
             parts = [
-                item["text"]
-                for item in msg_content
-                if isinstance(item, dict)
-                and item.get("type") == "text"
-                and isinstance(item.get("text"), str)
+                str(block.get("text") or "")
+                for block in blocks
+                if isinstance(block, dict) and block.get("type") == "text"
             ]
             raw_text = "\n".join(parts).strip()
+            if not raw_text:
+                raise RuntimeError("Anthropic 模型未返回有效公式文本")
         else:
-            raise RuntimeError(f"在线模型返回了不支持的内容类型：{type(msg_content).__name__}")
+            choices = data.get("choices") or []
+            if not choices:
+                raise RuntimeError("在线接口未返回有效 choices")
+
+            first_choice = choices[0] if isinstance(choices[0], dict) else {}
+            message = first_choice.get("message")
+            if not isinstance(message, dict):
+                raise RuntimeError("在线接口返回缺少有效的 message 对象")
+
+            msg_content = message.get("content")
+            if msg_content is None:
+                refusal = str(message.get("refusal") or "").strip()
+                detail = f"（{refusal}）" if refusal else ""
+                raise RuntimeError(f"在线模型未返回有效公式文本{detail}")
+            if isinstance(msg_content, str):
+                raw_text = msg_content.strip()
+            elif isinstance(msg_content, list):
+                parts = [
+                    item["text"]
+                    for item in msg_content
+                    if isinstance(item, dict)
+                    and item.get("type") == "text"
+                    and isinstance(item.get("text"), str)
+                ]
+                raw_text = "\n".join(parts).strip()
+            else:
+                raise RuntimeError(f"在线模型返回了不支持的内容类型：{type(msg_content).__name__}")
 
         raw_text = _strip_code_fences(raw_text)
         cleaned = post_process_latex(raw_text, strip_bold=strip_bold)

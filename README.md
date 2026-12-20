@@ -5,19 +5,19 @@
 [![Python](https://img.shields.io/badge/python-3.11-3776ab)](https://www.python.org/)
 [![License](https://img.shields.io/github/license/876679875/FormulaOCR)](LICENSE)
 
-面向 Windows 的数学公式识别桌面工具，支持 **本地离线 ONNX (`mfr-1.5`)** 与 **在线视觉 API** 双模式识别、离线 KaTeX 实时预览、Word 兼容 LaTeX 清洗导出，以及应用内自动更新。
+面向 Windows 的数学公式识别桌面工具，支持 **本地离线 ONNX (`mfr-1.5`)** 与 **多服务商在线视觉 API** 双模式识别、纯原生离线矢量实时预览、Word 兼容 LaTeX 清洗导出，以及应用内自动更新。
 
 ## 核心功能
 
 - **双模式公式识别**
   - **本地离线模式**：基于纯 `onnxruntime + tokenizers` 驱动 Pix2Text `mfr-1.5` ONNX 模型，纯 CPU 推理（约 0.25~0.35s），不占用独显显存，完全断网可用；内置深色底自动反色与背景自适应白边紧裁。
-  - **在线高精度模式**：兼容所有 OpenAI 视觉接口（DeepSeek `deepseek-flash`、通义千问 Qwen-VL、智谱 GLM-4V、OpenAI 等），支持一键拉取模型列表；未配置 Key 或断网/接口异常时自动回退本地离线模型。
+  - **在线高精度模式**：内置 DeepSeek、Anthropic Claude、Google Gemini、OpenAI、通义千问、Kimi、智谱 GLM、火山方舟豆包、腾讯混元、OpenRouter、硅基流动等主流服务商预设，各服务商独立保存 API Key、模型与思考强度；未配置 Key 或断网/接口异常时自动回退本地离线模型。
 - **高效交互**
   - 全局快捷键截图识别（默认 `Ctrl+Alt+Q`，支持自定义），多显示器与高 DPI 缩放防偏移选区。
   - 支持 `Ctrl+V` 粘贴剪贴板截图、直接拖入或打开本地图片文件、重新识别原图。
   - 支持系统托盘常驻与单实例防多开。
-- **Word 兼容 LaTeX 清洗与离线预览**
-  - 内置离线 KaTeX 渲染引擎，修改 LaTeX 代码实时预览效果。
+- **Word 兼容 LaTeX 清洗与纯原生离线矢量预览**
+  - 基于 Qt 内置 `QJSEngine` + 离线 MathJax TeX→SVG + `QtSvg` 原生绘制公式，完全不依赖 Edge WebView2 或浏览器子进程，无跨电脑白屏风险，任意高分屏缩放均锐利清晰。
   - 自动规整嵌套撇号、全角弯引号、多余空格、单字母变量正斜体（保留 `\mathrm{d}` 及多字母正体下标）与纯英文 `\text{}`，可选自动去除粗体标记（`\mathbf` / `\bf`）。
   - 一键复制纯 LaTeX、行内 `$...$`、行间 `$$...$$`、`\begin{equation}`，并支持识别后自动复制。
 - **本地历史与应用内在线更新**
@@ -81,6 +81,15 @@ uv pip install --no-deps -e .
 产物会输出在 `release_out/` 目录。
 
 ## 更新日志
+
+### v1.6.0
+- **彻底根治跨电脑公式预览纯白问题（纯原生矢量渲染架构）**：
+  - 移除 Edge WebView2、`QQuickView` 与浏览器子进程，改为 Qt 内置 `QJSEngine` + 离线单文件 MathJax（TeX → SVG）+ `QtSvg` 原生矢量绘制，与原图卡片走同一套 2D 管线，不再受 Edge 版本、显卡驱动、DirectComposition 合成或高分屏缩放影响。
+  - 剔除 `QtWebView`、`QtQuick`、`QtOpenGL`、`opengl32sw.dll` 等图形与 QML 运行库，安装包体积进一步缩减、运行内存占用更低；`RUNTIME_REVISION` 升级至 `6`。
+- **多服务商独立配置、新增主流 API 与思考强度调节**：
+  - 设置页改为按服务商独立保存各自的 API Key、Base URL、模型名与思考强度，切换服务商互不覆盖，已填 Key 的服务商直接标注 `✓ 已配 Key`。
+  - 新增 **Anthropic Claude**（原生 `/v1/messages` 协议）、**Google Gemini**、**月之暗面 Kimi**、**火山方舟（豆包）**、**腾讯混元** 等国内外主流接口，按综合能力排序并将 **DeepSeek** 置顶，各服务商默认均选用最新快速多模态模型（如 `deepseek-flash`、`claude-haiku-5-5`、`gemini-3.8-flash`、`gpt-6-luna`、`qwen3.8-flash`、`kimi-k3.1-pro-highspeed`、`glm-5.3-flash`、`doubao-seed-2-0-lite`、`hy4-flash`）。
+  - 新增 **思考强度** 选项（默认 / 关闭 / 低 / 中 / 高），自动适配 OpenAI 兼容与 Anthropic 自适应思考参数，遇到不支持思考参数的模型自动兼容回退，不报 400 错误。
 
 ### v1.5.4
 - **应用内更新下载大幅提速**：

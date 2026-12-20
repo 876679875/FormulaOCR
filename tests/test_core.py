@@ -676,42 +676,185 @@ def test_codex_stability_and_latex_regressions(monkeypatch, tmp_path: Path) -> N
     assert list(store.images_dir.glob("*.png")) == []
 
 
-def test_webview2_preview_self_contained_katex_html(tmp_path: Path) -> None:
+def test_native_mathjax_svg_preview_rendering() -> None:
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+    from PySide6.QtCore import QByteArray
+    from PySide6.QtSvg import QSvgRenderer
+    from PySide6.QtWidgets import QApplication
+
     from formula_ocr.preview import (
-        build_self_contained_katex_html,
-        export_formula_preview_html,
-        resolve_katex_dir,
-        resolve_preview_qml,
+        LatexPreviewWidget,
+        render_latex_to_svg,
+        resolve_mathjax_bundle,
     )
 
-    katex_dir = resolve_katex_dir()
-    qml_path = resolve_preview_qml()
-    assert qml_path.is_file()
-    qml_text = qml_path.read_text(encoding="utf-8")
-    assert "signal jsResult(" in qml_text
-    assert "function evalJs(reqId, code)" in qml_text
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
 
-    html = build_self_contained_katex_html(katex_dir)
-    raw_bytes = html.encode("utf-8")
-    # 必须严格低于 WebView2 NavigateToString 2 MB 上限
-    assert 200_000 < len(raw_bytes) < 1_500_000
-    assert "data:font/woff2;base64," in html
-    assert "window.__renderLatex" in html
-    assert "url(fonts/" not in html
+    bundle = resolve_mathjax_bundle()
+    assert bundle.is_file()
 
-    # 验证离线浏览器兜底预览 HTML 导出（含 </script> 转义防脚本注入）
-    exported = export_formula_preview_html(
-        katex_dir,
-        r"\frac{a}{b}</script><img src=x onerror=alert(1)>",
-        display_mode=True,
-        dest_file=tmp_path / "fallback.html",
+    # 复杂公式 + 中文 \text + cases + aligned 均应离线生成合法 QtSvg
+    for tex in (
+        r"\frac{\sum_{i=1}^{n}(X_i-\bar{X})(Y_i-\bar{Y})}{\sqrt{\sum_{i=1}^{n}(X_i-\bar{X})^2}}",
+        r"f(x) = \begin{cases} x^2 + 1, & \text{当 } x \ge 0 \\ -x, & \text{当 } x < 0 \end{cases}",
+        r"\begin{aligned} a &= b + c \\ d &= e \end{aligned}",
+    ):
+        res = render_latex_to_svg(tex, display_mode=True)
+        assert res.ok and not res.empty
+        assert "<svg" in res.svg and "currentColor" not in res.svg
+        assert res.width > 10 and res.height > 10
+        renderer = QSvgRenderer(QByteArray(res.svg.encode("utf-8")))
+        assert renderer.isValid()
+
+    # 语法错误应返回结构化错误而非崩溃
+    bad = render_latex_to_svg(r"\frac{1}{", display_mode=True)
+    assert not bad.ok and bad.error
+
+    # 原生预览控件切换公式、清空、报错均应稳定工作
+    widget = LatexPreviewWidget()
+    widget.resize(600, 160)
+    widget.set_latex(r"E = mc^2", display_mode=True)
+    assert widget._stack.currentWidget() is widget._scroll
+    widget.set_latex(r"\frac{1}{", display_mode=True)
+    assert widget._stack.currentWidget() is widget._message_page
+    assert "语法或渲染错误" in widget._message_label.text()
+    widget.set_latex("", display_mode=True)
+    assert widget._stack.currentWidget() is widget._message_page
+    widget.cleanup()
+
+
+def test_multi_provider_profiles_anthropic_and_reasoning_effort(monkeypatch, tmp_path: Path) -> None:
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+    from PySide6.QtWidgets import QApplication
+    from formula_ocr.online_ocr import (
+        ONLINE_API_PRESETS,
+        OnlineFormulaOCR,
+        detect_preset_id,
+        is_anthropic_endpoint,
     )
-    assert exported.is_file()
-    exported_text = exported.read_text(encoding="utf-8")
-    assert r"\\frac{a}{b}" in exported_text
-    assert "</script><img" not in exported_text
-    assert r"\u003c/script\u003e" in exported_text
-    assert "DOMContentLoaded" in exported_text
+    from formula_ocr.ui_main import SettingsDialog
+
+    # 1. 服务商排序校验：DeepSeek 固定第 1，包含 Claude / Gemini / OpenAI 及国内主流厂商
+    ids = [p.id for p in ONLINE_API_PRESETS]
+    assert ids[0] == "deepseek"
+    for must_have in ("claude", "gemini", "openai", "dashscope", "kimi", "bigmodel", "volcengine", "hunyuan"):
+        assert must_have in ids
+    assert detect_preset_id("https://api.anthropic.com/v1") == "claude"
+    assert detect_preset_id("https://generativelanguage.googleapis.com/v1beta/openai") == "gemini"
+    assert detect_preset_id("https://api.moonshot.cn/v1") == "kimi"
+    assert detect_preset_id("https://ark.cn-beijing.volces.com/api/v3") == "volcengine"
+    assert detect_preset_id("https://api.hunyuan.cloud.tencent.com/v1") == "hunyuan"
+    assert is_anthropic_endpoint("https://api.anthropic.com/v1")
+    assert not is_anthropic_endpoint("https://api.deepseek.com")
+
+    # 2. 各服务商独立保存 API Key / 模型 / 思考强度，切换互不覆盖
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+    cfg = AppConfig()
+    dlg = SettingsDialog(cfg)
+    dlg.online_key_edit.setText("sk-ds-key")
+    dlg.reasoning_combo.setCurrentIndex(dlg.reasoning_combo.findData("low"))
+
+    # 切换到 Gemini 填入独立 Key
+    dlg.preset_combo.setCurrentIndex(dlg.preset_combo.findData("gemini"))
+    assert dlg.online_key_edit.text() == ""
+    assert dlg.online_model_combo.currentText() == "gemini-3.8-flash"
+    dlg.online_key_edit.setText("AIza-gemini-key")
+    dlg.reasoning_combo.setCurrentIndex(dlg.reasoning_combo.findData("high"))
+
+    # 切换到 Claude 填入独立 Key
+    dlg.preset_combo.setCurrentIndex(dlg.preset_combo.findData("claude"))
+    assert dlg.online_key_edit.text() == ""
+    assert dlg.online_model_combo.currentText() == "claude-haiku-5-5"
+    dlg.online_key_edit.setText("sk-ant-claude-key")
+
+    # 切回 DeepSeek，原 Key 与思考强度完好保留
+    dlg.preset_combo.setCurrentIndex(dlg.preset_combo.findData("deepseek"))
+    assert dlg.online_key_edit.text() == "sk-ds-key"
+    assert dlg.reasoning_combo.currentData() == "low"
+
+    saved = dlg.build_config()
+    saved.save(tmp_path)
+    reloaded = AppConfig.load(tmp_path)
+    assert reloaded.online_provider == "deepseek"
+    assert reloaded.online_api_key == "sk-ds-key"
+    assert reloaded.online_reasoning_effort == "low"
+    assert reloaded.online_profiles["gemini"]["api_key"] == "AIza-gemini-key"
+    assert reloaded.online_profiles["gemini"]["reasoning_effort"] == "high"
+    assert reloaded.online_profiles["claude"]["api_key"] == "sk-ant-claude-key"
+    dlg.close()
+
+    # 3. 验证 Anthropic 原生 Messages API（含 adaptive thinking + effort）
+    captured: list[dict] = []
+
+    class AnthropicOkResp:
+        status_code = 200
+        reason = "OK"
+        text = ""
+
+        def json(self):
+            return {
+                "content": [
+                    {"type": "thinking", "thinking": "step by step"},
+                    {"type": "text", "text": r"\int_0^1 x^2 \, dx = \frac{1}{3}"},
+                ]
+            }
+
+    def fake_anthropic_post(url, headers=None, json=None, timeout=None):
+        captured.append({"url": url, "headers": headers, "json": json})
+        return AnthropicOkResp()
+
+    monkeypatch.setattr("requests.post", fake_anthropic_post)
+    img = Image.new("RGB", (80, 40), (255, 255, 255))
+    client_ant = OnlineFormulaOCR(
+        base_url="https://api.anthropic.com/v1",
+        api_key="sk-ant-test",
+        model="claude-haiku-5-5",
+        reasoning_effort="medium",
+    )
+    res_ant = client_ant.recognize(img)
+    assert r"\int_0^1" in res_ant.latex
+    assert captured[0]["url"] == "https://api.anthropic.com/v1/messages"
+    assert captured[0]["headers"]["x-api-key"] == "sk-ant-test"
+    assert captured[0]["json"]["thinking"] == {"type": "adaptive"}
+    assert captured[0]["json"]["output_config"] == {"effort": "medium"}
+    assert "temperature" not in captured[0]["json"]
+
+    # 4. 验证不支持思考参数的模型返回 400 时自动剥离参数重试成功
+    calls: list[dict] = []
+
+    class RejectThinkingThenOk:
+        def __init__(self, idx: int) -> None:
+            self._idx = idx
+            self.status_code = 400 if idx == 0 else 200
+            self.reason = "Bad Request" if idx == 0 else "OK"
+            self.text = '{"error":{"message":"Unrecognized request argument supplied: reasoning_effort"}}' if idx == 0 else ""
+
+        def json(self):
+            return {"choices": [{"message": {"content": "a^2 + b^2 = c^2"}}]}
+
+    def fake_fallback_post(url, headers=None, json=None, timeout=None):
+        idx = len(calls)
+        calls.append(dict(json or {}))
+        return RejectThinkingThenOk(idx)
+
+    monkeypatch.setattr("requests.post", fake_fallback_post)
+    client_oai = OnlineFormulaOCR(
+        base_url="https://api.openai.com/v1",
+        api_key="sk-oai",
+        model="gpt-4o-mini",
+        reasoning_effort="high",
+    )
+    res_oai = client_oai.recognize(img)
+    assert res_oai.latex == "a^2+b^2=c^2"
+    assert len(calls) == 2
+    assert calls[0].get("reasoning_effort") == "high"
+    assert "reasoning_effort" not in calls[1]
 
 
 def test_online_presets_and_error_classification(monkeypatch) -> None:

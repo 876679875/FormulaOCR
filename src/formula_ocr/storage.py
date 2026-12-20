@@ -9,7 +9,7 @@ import shutil
 import sqlite3
 import sys
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -17,10 +17,12 @@ from typing import Literal
 DeviceMode = Literal["auto", "cuda", "cpu"]
 CopyFormat = Literal["none", "raw", "inline", "block", "equation"]
 OcrMode = Literal["local", "online"]
+ReasoningEffort = Literal["default", "none", "low", "medium", "high"]
 
 _VALID_DEVICE_MODES = {"auto", "cuda", "cpu"}
 _VALID_COPY_FORMATS = {"none", "raw", "inline", "block", "equation"}
 _VALID_OCR_MODES = {"local", "online"}
+_VALID_REASONING_EFFORTS = {"default", "none", "low", "medium", "high"}
 _CACHED_DATA_DIR: Path | None = None
 
 
@@ -155,9 +157,12 @@ class AppConfig:
     model_dir: str = ""
     ocr_mode: OcrMode = "local"
     strip_bold: bool = True
+    online_provider: str = "deepseek"
     online_base_url: str = "https://api.deepseek.com"
     online_api_key: str = ""
     online_model: str = "deepseek-flash"
+    online_reasoning_effort: ReasoningEffort = "default"
+    online_profiles: dict[str, dict[str, str]] = field(default_factory=dict)
     online_timeout: int = 25
     auto_check_update: bool = True
     github_mirror: str = ""
@@ -199,7 +204,68 @@ class AppConfig:
         if ocr_mode not in _VALID_OCR_MODES:
             ocr_mode = defaults.ocr_mode
 
+        reasoning_effort = _str("online_reasoning_effort", defaults.online_reasoning_effort).strip().lower()
+        if reasoning_effort not in _VALID_REASONING_EFFORTS:
+            reasoning_effort = defaults.online_reasoning_effort
+
         hotkey = _str("hotkey", defaults.hotkey).strip() or defaults.hotkey
+        online_provider = _str("online_provider", "").strip().lower()
+        online_base_url = _str("online_base_url", defaults.online_base_url).strip()
+        online_api_key = _str("online_api_key", defaults.online_api_key).strip()
+        online_model = _str("online_model", defaults.online_model).strip()
+
+        raw_profiles = raw.get("online_profiles")
+        sanitized_profiles: dict[str, dict[str, str]] = {}
+        if isinstance(raw_profiles, dict):
+            for pid, pdata in raw_profiles.items():
+                if not isinstance(pid, str) or not pid.strip() or not isinstance(pdata, dict):
+                    continue
+                clean_pid = pid.strip().lower()
+                p_effort = str(pdata.get("reasoning_effort") or "default").strip().lower()
+                if p_effort not in _VALID_REASONING_EFFORTS:
+                    p_effort = "default"
+                sanitized_profiles[clean_pid] = {
+                    "base_url": str(pdata.get("base_url") or "").strip(),
+                    "api_key": str(pdata.get("api_key") or "").strip(),
+                    "model": str(pdata.get("model") or "").strip(),
+                    "reasoning_effort": p_effort,
+                }
+
+        # 兼容旧版单 Key 配置：若未显式记录 online_provider 或缺少当前档位，按 URL 推断并回填
+        if not online_provider:
+            low_url = online_base_url.lower()
+            if "deepseek.com" in low_url:
+                online_provider = "deepseek"
+            elif "generativelanguage.googleapis.com" in low_url:
+                online_provider = "gemini"
+            elif "anthropic.com" in low_url:
+                online_provider = "claude"
+            elif "openai.com" in low_url:
+                online_provider = "openai"
+            elif "dashscope.aliyuncs.com" in low_url:
+                online_provider = "dashscope"
+            elif "moonshot.cn" in low_url or "moonshot.ai" in low_url:
+                online_provider = "kimi"
+            elif "bigmodel.cn" in low_url:
+                online_provider = "bigmodel"
+            elif "volces.com" in low_url:
+                online_provider = "volcengine"
+            elif "hunyuan.cloud.tencent.com" in low_url:
+                online_provider = "hunyuan"
+            elif "openrouter.ai" in low_url:
+                online_provider = "openrouter"
+            elif "siliconflow" in low_url:
+                online_provider = "siliconflow"
+            else:
+                online_provider = "custom" if online_base_url else "deepseek"
+
+        if online_provider not in sanitized_profiles and (online_base_url or online_api_key or online_model):
+            sanitized_profiles[online_provider] = {
+                "base_url": online_base_url,
+                "api_key": online_api_key,
+                "model": online_model,
+                "reasoning_effort": reasoning_effort,
+            }
 
         return cls(
             hotkey=hotkey,
@@ -210,9 +276,12 @@ class AppConfig:
             model_dir=_str("model_dir", defaults.model_dir).strip(),
             ocr_mode=ocr_mode,  # type: ignore[arg-type]
             strip_bold=_bool("strip_bold", defaults.strip_bold),
-            online_base_url=_str("online_base_url", defaults.online_base_url).strip(),
-            online_api_key=_str("online_api_key", defaults.online_api_key).strip(),
-            online_model=_str("online_model", defaults.online_model).strip(),
+            online_provider=online_provider,
+            online_base_url=online_base_url,
+            online_api_key=online_api_key,
+            online_model=online_model,
+            online_reasoning_effort=reasoning_effort,  # type: ignore[arg-type]
+            online_profiles=sanitized_profiles,
             online_timeout=_int("online_timeout", defaults.online_timeout),
             auto_check_update=_bool("auto_check_update", defaults.auto_check_update),
             github_mirror=_str("github_mirror", defaults.github_mirror).strip(),

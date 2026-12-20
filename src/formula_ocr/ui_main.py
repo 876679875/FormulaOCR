@@ -62,9 +62,11 @@ from .hotkey import GlobalHotkeyManager, parse_hotkey
 from .ocr_engine import FormulaOCREngine, RecognizeResult
 from .online_ocr import (
     ONLINE_API_PRESETS,
+    REASONING_EFFORT_OPTIONS,
     OnlineFormulaOCR,
     detect_preset_id,
     fetch_available_models,
+    get_preset_by_id,
     infer_default_model,
     test_online_connection,
 )
@@ -841,6 +843,24 @@ class SettingsDialog(QDialog):
         self._test_worker: _TestConnectionWorker | None = None
         self._updating_preset = False
 
+        # 深拷贝各服务商独立配置，切换服务商时互不覆盖 API Key / 模型 / 思考强度
+        self._profiles: dict[str, dict[str, str]] = {
+            pid: dict(pdata) for pid, pdata in (config.online_profiles or {}).items()
+        }
+        initial_preset = (
+            config.online_provider
+            if get_preset_by_id(config.online_provider) is not None
+            else detect_preset_id(config.online_base_url)
+        )
+        self._active_preset_id = initial_preset
+        if initial_preset not in self._profiles or config.online_api_key:
+            self._profiles[initial_preset] = {
+                "base_url": config.online_base_url,
+                "api_key": config.online_api_key,
+                "model": config.online_model,
+                "reasoning_effort": config.online_reasoning_effort,
+            }
+
         form = QFormLayout(self)
         form.setSpacing(10)
 
@@ -867,32 +887,31 @@ class SettingsDialog(QDialog):
         self.tray_check.setChecked(config.minimize_to_tray)
         form.addRow("", self.tray_check)
 
-        online_sep = QLabel("在线高精度识别（OpenAI 视觉兼容接口，可选）", self)
+        online_sep = QLabel("在线高精度识别（各服务商独立保存 API Key 与模型，可选）", self)
         online_sep.setStyleSheet("font-weight: 600; color: #0f172a; padding-top: 6px;")
         form.addRow(online_sep)
 
         self.preset_combo = QComboBox(self)
         for preset in ONLINE_API_PRESETS:
-            self.preset_combo.addItem(preset.label, preset.id)
-        matched_preset = detect_preset_id(config.online_base_url)
-        p_idx = self.preset_combo.findData(matched_preset)
+            self.preset_combo.addItem(self._format_preset_label(preset.id), preset.id)
+        p_idx = self.preset_combo.findData(initial_preset)
         if p_idx >= 0:
             self.preset_combo.setCurrentIndex(p_idx)
         self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
-        form.addRow("API 服务商预设：", self.preset_combo)
+        form.addRow("API 服务商：", self.preset_combo)
 
         self.online_url_edit = QLineEdit(config.online_base_url, self)
         self.online_url_edit.setPlaceholderText(
-            "例如：https://api.deepseek.com 或自定义 OpenAI 兼容接口地址"
+            "例如：https://api.deepseek.com 或自定义兼容接口地址"
         )
-        self.online_url_edit.textEdited.connect(self._on_url_manually_edited)
         form.addRow("API Base URL：", self.online_url_edit)
 
         key_row = QHBoxLayout()
         key_row.setContentsMargins(0, 0, 0, 0)
         self.online_key_edit = QLineEdit(config.online_api_key, self)
         self.online_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.online_key_edit.setPlaceholderText("填写自己的 API Key（留空则始终本地离线）")
+        self.online_key_edit.setPlaceholderText("填写当前服务商独立的 API Key（留空则走本地离线）")
+        self.online_key_edit.textEdited.connect(self._on_api_key_edited)
         key_row.addWidget(self.online_key_edit, 1)
         show_key_check = QCheckBox("显示", self)
         show_key_check.toggled.connect(
@@ -908,11 +927,8 @@ class SettingsDialog(QDialog):
         self.online_model_combo = QComboBox(self)
         self.online_model_combo.setEditable(True)
         self.online_model_combo.lineEdit().setPlaceholderText(
-            "推荐 deepseek-flash，可手填或点右侧「自动获取」"
+            "默认最新快速视觉模型，可下拉切换、手填或点「自动获取」"
         )
-        if config.online_model:
-            self.online_model_combo.addItem(config.online_model)
-            self.online_model_combo.setCurrentText(config.online_model)
         model_row.addWidget(self.online_model_combo, 1)
 
         self.fetch_models_btn = QPushButton("自动获取", self)
@@ -923,6 +939,11 @@ class SettingsDialog(QDialog):
         self.test_conn_btn.clicked.connect(self._test_connection)
         model_row.addWidget(self.test_conn_btn)
         form.addRow("视觉模型名称：", model_row)
+
+        self.reasoning_combo = QComboBox(self)
+        for code, label in REASONING_EFFORT_OPTIONS:
+            self.reasoning_combo.addItem(label, code)
+        form.addRow("思考强度：", self.reasoning_combo)
 
         timeout_row = QHBoxLayout()
         timeout_row.setContentsMargins(0, 0, 0, 0)
@@ -937,12 +958,14 @@ class SettingsDialog(QDialog):
         form.addRow("在线请求超时：", timeout_row)
 
         self.model_fetch_hint = QLabel(
-            "首选推荐 DeepSeek（deepseek-flash）；选预设后仍可自由改写地址和模型名，填完可点「测试连接」验证。",
+            "按服务商独立保存 Key、模型与思考强度，切换互不覆盖；不支持思考参数的模型会自动兼容回退。",
             self,
         )
         self.model_fetch_hint.setStyleSheet("color: #64748b; font-size: 12px;")
         self.model_fetch_hint.setWordWrap(True)
         form.addRow("", self.model_fetch_hint)
+
+        self._load_profile_into_fields(initial_preset)
 
         self.hf_edit = QLineEdit(config.hf_endpoint, self)
         self.hf_edit.setPlaceholderText("留空则使用官方 Hugging Face")
@@ -985,33 +1008,78 @@ class SettingsDialog(QDialog):
         if focus_api_key:
             QTimer.singleShot(0, self.online_key_edit.setFocus)
 
+    def _format_preset_label(self, preset_id: str) -> str:
+        preset = get_preset_by_id(preset_id)
+        base_label = preset.label if preset is not None else preset_id
+        prof = self._profiles.get(preset_id) or {}
+        if (prof.get("api_key") or "").strip():
+            return f"{base_label}  ✓ 已配 Key"
+        return base_label
+
+    def _refresh_preset_combo_labels(self) -> None:
+        for i in range(self.preset_combo.count()):
+            pid = str(self.preset_combo.itemData(i) or "")
+            if pid:
+                self.preset_combo.setItemText(i, self._format_preset_label(pid))
+
+    def _save_current_fields_to_profile(self) -> None:
+        pid = self._active_preset_id
+        if not pid:
+            return
+        self._profiles[pid] = {
+            "base_url": self.online_url_edit.text().strip(),
+            "api_key": self.online_key_edit.text().strip(),
+            "model": self.online_model_combo.currentText().strip(),
+            "reasoning_effort": str(self.reasoning_combo.currentData() or "default"),
+        }
+
+    def _load_profile_into_fields(self, preset_id: str) -> None:
+        preset = get_preset_by_id(preset_id)
+        saved = self._profiles.get(preset_id) or {}
+
+        base_url = saved.get("base_url") or (preset.base_url if preset is not None else "")
+        api_key = saved.get("api_key") or ""
+        model = saved.get("model") or (preset.default_model if preset is not None else "")
+        effort = saved.get("reasoning_effort") or "default"
+
+        self._updating_preset = True
+        try:
+            self.online_url_edit.setText(base_url)
+            self.online_key_edit.setText(api_key)
+
+            self.online_model_combo.clear()
+            choices: list[str] = []
+            if model:
+                choices.append(model)
+            if preset is not None:
+                for rec in preset.recommended_models:
+                    if rec not in choices:
+                        choices.append(rec)
+            if choices:
+                self.online_model_combo.addItems(choices)
+            self.online_model_combo.setCurrentText(model)
+
+            r_idx = self.reasoning_combo.findData(effort)
+            self.reasoning_combo.setCurrentIndex(r_idx if r_idx >= 0 else 0)
+        finally:
+            self._updating_preset = False
+
+    def _on_api_key_edited(self, _text: str) -> None:
+        if self._updating_preset:
+            return
+        self._save_current_fields_to_profile()
+        self._refresh_preset_combo_labels()
+
     def _on_preset_changed(self) -> None:
         if self._updating_preset:
             return
-        preset_id = self.preset_combo.currentData()
-        for preset in ONLINE_API_PRESETS:
-            if preset.id == preset_id:
-                if preset.base_url:
-                    self._updating_preset = True
-                    try:
-                        self.online_url_edit.setText(preset.base_url)
-                        if preset.default_model:
-                            self.online_model_combo.setCurrentText(preset.default_model)
-                    finally:
-                        self._updating_preset = False
-                break
-
-    def _on_url_manually_edited(self, text: str) -> None:
-        if self._updating_preset:
+        new_pid = str(self.preset_combo.currentData() or "")
+        if not new_pid or new_pid == self._active_preset_id:
             return
-        detected = detect_preset_id(text)
-        idx = self.preset_combo.findData(detected)
-        if idx >= 0 and idx != self.preset_combo.currentIndex():
-            self._updating_preset = True
-            try:
-                self.preset_combo.setCurrentIndex(idx)
-            finally:
-                self._updating_preset = False
+        self._save_current_fields_to_profile()
+        self._active_preset_id = new_pid
+        self._load_profile_into_fields(new_pid)
+        self._refresh_preset_combo_labels()
 
     def _test_connection(self) -> None:
         base_url = self.online_url_edit.text().strip()
@@ -1110,9 +1178,28 @@ class SettingsDialog(QDialog):
         super().accept()
 
     def build_config(self) -> AppConfig:
+        self._save_current_fields_to_profile()
+        active_pid = self._active_preset_id or detect_preset_id(self.online_url_edit.text().strip())
+        base_url = self.online_url_edit.text().strip()
+        api_key = self.online_key_edit.text().strip()
         model_text = self.online_model_combo.currentText().strip()
         if not model_text:
-            model_text = infer_default_model(self.online_url_edit.text().strip())
+            model_text = infer_default_model(base_url)
+        effort = str(self.reasoning_combo.currentData() or "default")
+        self._profiles[active_pid] = {
+            "base_url": base_url,
+            "api_key": api_key,
+            "model": model_text,
+            "reasoning_effort": effort,
+        }
+        cleaned_profiles = {
+            pid: dict(pdata)
+            for pid, pdata in self._profiles.items()
+            if pid == active_pid
+            or (pdata.get("api_key") or "").strip()
+            or (pdata.get("base_url") or "").strip()
+            or (pdata.get("model") or "").strip()
+        }
         return AppConfig(
             hotkey=self.hotkey_edit.text().strip(),
             device_mode="cpu",
@@ -1122,9 +1209,12 @@ class SettingsDialog(QDialog):
             model_dir=self.model_dir_edit.text().strip(),
             ocr_mode=self._config.ocr_mode,
             strip_bold=self.strip_bold_check.isChecked(),
-            online_base_url=self.online_url_edit.text().strip(),
-            online_api_key=self.online_key_edit.text().strip(),
+            online_provider=active_pid,
+            online_base_url=base_url,
+            online_api_key=api_key,
             online_model=model_text,
+            online_reasoning_effort=effort,  # type: ignore[arg-type]
+            online_profiles=cleaned_profiles,
             online_timeout=self.timeout_spin.value(),
             auto_check_update=self.auto_update_check.isChecked(),
             github_mirror=self.github_mirror_edit.text().strip(),
@@ -1517,14 +1607,14 @@ class MainWindow(QMainWindow):
         img_layout.addWidget(self.image_view, 1)
         work_splitter.addWidget(img_box)
 
-        # 2. KaTeX 渲染预览卡片
+        # 2. 原生矢量渲染预览卡片
         preview_box = QFrame(self)
         preview_box.setObjectName("card")
         preview_layout = QVBoxLayout(preview_box)
         preview_layout.setContentsMargins(12, 10, 12, 10)
         preview_layout.setSpacing(6)
         p_head = QHBoxLayout()
-        lbl_prev = QLabel("实时公式渲染预览（离线 KaTeX）", self)
+        lbl_prev = QLabel("实时公式渲染预览（离线矢量渲染）", self)
         lbl_prev.setStyleSheet("font-weight: 600; color: #0f172a; font-size: 13.5px;")
         p_head.addWidget(lbl_prev)
         p_head.addStretch(1)
@@ -1917,6 +2007,7 @@ class MainWindow(QMainWindow):
                 api_key=self._config.online_api_key,
                 model=self._config.online_model,
                 timeout=self._config.online_timeout,
+                reasoning_effort=self._config.online_reasoning_effort,
             )
             self._ocr_worker = _RecognizeWorker(
                 job_id,

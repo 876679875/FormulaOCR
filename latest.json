@@ -1,19 +1,19 @@
 {
-  "version": "1.6.5",
-  "tag": "v1.6.5",
+  "version": "1.6.6",
+  "tag": "v1.6.6",
   "runtime_revision": 6,
-  "release_url": "https://github.com/876679875/FormulaOCR/releases/tag/v1.6.5",
-  "notes": "- **大幅提速并加固应用内在线更新下载**：\n  - 更新内置国内加速节点池为实测高速稳定节点（`edgeone.gh-proxy.org`、`cdn.gh-proxy.org`、`hk.gh-proxy.org`、`gh-proxy.com`），移除已失效的 `ghfast.top`。\n  - 修复测速明确失败的节点被误判为未测速备选线路、导致在唯一存活线路上触发低速切线而直接报错失败的问题，同时跳过已在热切池中失败的节点避免重复重连。",
+  "release_url": "https://github.com/876679875/FormulaOCR/releases/tag/v1.6.6",
+  "notes": "- **检查更新提速至 0.2~2 秒（告别 30+ 秒卡顿）**：\n  - 将检查更新改为多官方受信任节点并发竞速（`cdn.jsdelivr.net`、`raw.githubusercontent.com`、`api.github.com`）并收紧单连接超时与总墙钟上限，彻底避免直连 `raw.githubusercontent.com` 多 IP 累加超时拖慢几十秒；全程不降低官方源安全校验等级。",
   "installer": {
-    "name": "FormulaOCR-v1.6.5-Setup.exe",
-    "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.6.5/FormulaOCR-v1.6.5-Setup.exe",
-    "sha256": "cbe2eb0f4e0437d9b1752a47f095340a6dafcedd23705301b4acb343f8169037",
-    "size": 168751087
+    "name": "FormulaOCR-v1.6.6-Setup.exe",
+    "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.6.6/FormulaOCR-v1.6.6-Setup.exe",
+    "sha256": "b9d53dc80409bb9fd8f1321966d70c96898854aa01bf747b5b20c315bea87242",
+    "size": 168751954
   },
   "patch": {
-    "name": "FormulaOCR-v1.6.5-Update.exe",
-    "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.6.5/FormulaOCR-v1.6.5-Update.exe",
-    "sha256": "e5b367b8ffd3c9aa3c2857f55e8f649803b3c8ef609947b78f0751b041b01056",
-    "size": 12815036
+    "name": "FormulaOCR-v1.6.6-Update.exe",
+    "url": "https://github.com/876679875/FormulaOCR/releases/download/v1.6.6/FormulaOCR-v1.6.6-Update.exe",
+    "sha256": "7cc7350cbbc12da1bf02e55893922105007fb4c4c20d836659a3c5547b1a977e",
+    "size": 12816253
   }
 }

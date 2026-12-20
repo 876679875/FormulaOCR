@@ -1,11 +1,14 @@
-# FormulaOCR
-
-[![Release](https://img.shields.io/github/v/release/876679875/FormulaOCR)](https://github.com/876679875/FormulaOCR/releases)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078d4)](https://github.com/876679875/FormulaOCR/releases)
-[![Python](https://img.shields.io/badge/python-3.11-3776ab)](https://www.python.org/)
-[![License](https://img.shields.io/github/license/876679875/FormulaOCR)](LICENSE)
-
-面向 Windows 的数学公式识别桌面工具，支持 **本地离线 ONNX (`mfr-1.5`)** 与 **多服务商在线视觉 API** 双模式识别、纯原生离线矢量实时预览、Word 兼容 LaTeX 清洗导出，以及应用内自动更新。
+<div align="center">
+  <img src="assets/app_icon.png" alt="FormulaOCR Logo" width="88" height="88" />
+  <h1>FormulaOCR</h1>
+  <p>面向 Windows 的数学公式识别桌面工具，支持 <strong>本地离线 ONNX (<code>mfr-1.5</code>)</strong> 与 <strong>多服务商在线视觉 API</strong> 双模式识别、纯原生离线矢量实时预览、Word 兼容 LaTeX 清洗导出，以及应用内自动更新。</p>
+  <p>
+    <a href="https://github.com/876679875/FormulaOCR/releases"><img src="https://img.shields.io/github/v/release/876679875/FormulaOCR" alt="Release" /></a>
+    <a href="https://github.com/876679875/FormulaOCR/releases"><img src="https://img.shields.io/badge/platform-Windows%20x64-0078d4" alt="Platform" /></a>
+    <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.11-3776ab" alt="Python" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/876679875/FormulaOCR" alt="License" /></a>
+  </p>
+</div>
 
 ## 核心功能
 

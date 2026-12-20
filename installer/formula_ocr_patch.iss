@@ -2,7 +2,7 @@
 ; 与完整包一致使用管理员权限，默认自动定位已安装的 C:\Program Files\FormulaOCR 并覆盖 FormulaOCR.exe。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.6.2"
+  #define MyAppVersion "1.6.3"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "..\dist\FormulaOCR"

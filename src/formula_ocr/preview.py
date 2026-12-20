@@ -33,6 +33,7 @@ _WIDTH_ATTR_RE = re.compile(r'width="[^"]+"')
 _HEIGHT_ATTR_RE = re.compile(r'height="[^"]+"')
 _FONT_FAMILY_SERIF_RE = re.compile(r'font-family="serif"')
 _SCALE_RE = re.compile(r"scale\(\s*([-+0-9.eE]+)(?:[\s,]+([-+0-9.eE]+))?\s*\)")
+_TRANSLATE_RE = re.compile(r"translate\(\s*([-+0-9.eE]+)(?:[\s,]+([-+0-9.eE]+))?\s*\)")
 _PATH_TOKEN_RE = re.compile(
     r"[MLHVQTCSZmlhvqtcsz]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
 )
@@ -209,7 +210,54 @@ def _flatten_nested_svgs(svg_str: str) -> str:
             else:
                 _walk(child)
 
+    def _merge_sqrt_bars(node: ET.Element) -> None:
+        """将高根号中 E001 拐角与右侧顶梁 <rect> 合并为单一闭合 <path>，消除接缝与上下双线重影。"""
+        for g in node.iter(f"{ns}g"):
+            if g.attrib.get("data-mml-node") not in ("msqrt", "mroot"):
+                continue
+            bar_rect = next((c for c in g if c.tag == f"{ns}rect"), None)
+            if bar_rect is None:
+                continue
+            mo_group = None
+            e001 = None
+            for child in g:
+                if child.tag == f"{ns}g" and child.attrib.get("data-mml-node") == "mo":
+                    found = next(
+                        (p for p in child if p.tag == f"{ns}path" and p.attrib.get("data-c") == "E001"),
+                        None,
+                    )
+                    if found is not None:
+                        mo_group = child
+                        e001 = found
+                        break
+            if mo_group is None or e001 is None:
+                continue
+            try:
+                rx = float(bar_rect.attrib.get("x", "0"))
+                rw = float(bar_rect.attrib.get("width", "0"))
+            except ValueError:
+                continue
+            if rw <= 0:
+                continue
+            mo_dx = 0.0
+            m_tr = _TRANSLATE_RE.search(mo_group.attrib.get("transform", ""))
+            if m_tr:
+                try:
+                    mo_dx = float(m_tr.group(1))
+                except ValueError:
+                    mo_dx = 0.0
+            right_x = rx + rw - mo_dx
+            if right_x <= 750:
+                continue
+            # 统一拐角与横梁厚度为 45 单位并合并为单一闭合路径（无缝、无重叠）
+            e001.attrib["d"] = (
+                f"M702 589Q706 601 718 605H{right_x:g}V560H742V0"
+                "Q734 -14 724 -14H720Q708 -14 702 0V589Z"
+            )
+            g.remove(bar_rect)
+
     _walk(root)
+    _merge_sqrt_bars(root)
     return ET.tostring(root, encoding="unicode")
 
 

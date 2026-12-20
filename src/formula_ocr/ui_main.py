@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import html
 import io
+import re
 import threading
 import time
 from pathlib import Path
@@ -27,6 +29,7 @@ from PySide6.QtGui import (
     QShortcut,
 )
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -53,6 +56,7 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyledItemDelegate,
     QSystemTrayIcon,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -525,11 +529,20 @@ class HistoryItemDelegate(QStyledItemDelegate):
 
 
 class HistoryListWidget(QListWidget):
-    """宽度变化时实时重新布局缩略图卡片，让公式图片随拖拽等比放大。"""
+    """宽度变化时实时重新布局缩略图卡片，支持 Ctrl/Shift 多选与 Delete 快捷删除。"""
+
+    delete_requested = Signal()
 
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
         self.scheduleDelayedItemsLayout()
+
+    def keyPressEvent(self, event) -> None:  # type: ignore[override]
+        if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and self.selectedItems():
+            self.delete_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class _UpdateCheckWorker(QThread):
@@ -584,6 +597,81 @@ def _format_size(num_bytes: int, *, zero_as_unknown: bool = True) -> str:
     return f"{num_bytes / (1024 * 1024):.1f} MB"
 
 
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_INLINE_BOLD_RE = re.compile(r"\*\*([^*\n]+)\*\*")
+
+
+def _format_inline_markdown(text: str) -> str:
+    """将单行文本安全转义后，把 `code` 与 **bold** 转为干净的 Qt 富文本标签。"""
+    escaped = html.escape(text, quote=True)
+    code_tokens: list[str] = []
+
+    def _hold_code(match: re.Match[str]) -> str:
+        idx = len(code_tokens)
+        code_tokens.append(
+            "<span style='font-family:Consolas,\"Cascadia Mono\",monospace;"
+            "background:#e2e8f0;color:#0f172a;font-size:12px;'>"
+            f"&nbsp;{match.group(1)}&nbsp;</span>"
+        )
+        return f"\x00CODE{idx}\x00"
+
+    held = _INLINE_CODE_RE.sub(_hold_code, escaped)
+    held = _INLINE_BOLD_RE.sub(r"<b style='color:#0f172a;'>\1</b>", held)
+    for idx, token_html in enumerate(code_tokens):
+        held = held.replace(f"\x00CODE{idx}\x00", token_html)
+    return held
+
+
+def render_release_notes_html(raw_notes: str) -> str:
+    """将 Markdown 风格的更新日志渲染为结构清晰、紧凑易读的只读富文本 HTML。"""
+    text = (raw_notes or "").strip() or "常规功能优化与问题修复。"
+    parts: list[str] = []
+
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+
+        m_head = re.match(r"^(#{1,4})\s+(.+)$", stripped)
+        if m_head:
+            parts.append(
+                "<div style='font-size:13.5px;font-weight:600;color:#0f172a;"
+                "margin:10px 0 4px 0;'>"
+                f"{_format_inline_markdown(m_head.group(2).strip())}</div>"
+            )
+            continue
+
+        m_bullet = re.match(r"^(\s*)[-*•]\s+(.+)$", raw_line)
+        if m_bullet:
+            indent = len(m_bullet.group(1).expandtabs(2))
+            item_body = _format_inline_markdown(m_bullet.group(2).strip())
+            if indent >= 2:
+                parts.append(
+                    "<div style='margin:2px 0 3px 16px;color:#475569;font-size:12.5px;'>"
+                    "<span style='color:#94a3b8;'>▪</span>&nbsp;&nbsp;"
+                    f"{item_body}</div>"
+                )
+            else:
+                top_margin = "8px" if parts else "0px"
+                parts.append(
+                    f"<div style='margin:{top_margin} 0 3px 0;color:#1e293b;font-size:13px;'>"
+                    "<span style='color:#2563eb;font-weight:700;'>●</span>&nbsp;&nbsp;"
+                    f"{item_body}</div>"
+                )
+            continue
+
+        parts.append(
+            f"<div style='margin:4px 0;color:#334155;font-size:13px;'>{_format_inline_markdown(stripped)}</div>"
+        )
+
+    body = "".join(parts)
+    return (
+        "<html><body style='margin:0;padding:0;font-family:\"Microsoft YaHei UI\","
+        "\"Segoe UI\",sans-serif;font-size:13px;line-height:1.48;color:#334155;'>"
+        f"{body}</body></html>"
+    )
+
+
 class UpdateDialog(QDialog):
     """发现新版本弹窗：展示更新日志、下载安装包并拉起静默升级。"""
 
@@ -606,7 +694,7 @@ class UpdateDialog(QDialog):
         self._speed_text = ""
 
         self.setWindowTitle(f"发现新版本 v{info.version}")
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(540)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
@@ -628,11 +716,22 @@ class UpdateDialog(QDialog):
         sub.setWordWrap(True)
         layout.addWidget(sub)
 
-        notes_box = QPlainTextEdit(self)
-        notes_box.setReadOnly(True)
-        notes_box.setMinimumHeight(130)
-        notes_box.setPlainText(info.notes or "常规功能优化与问题修复。")
-        layout.addWidget(notes_box)
+        self.notes_box = QTextBrowser(self)
+        self.notes_box.setReadOnly(True)
+        self.notes_box.setOpenLinks(False)
+        self.notes_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.notes_box.setMinimumHeight(200)
+        self.notes_box.document().setDocumentMargin(10)
+        self.notes_box.setStyleSheet(
+            "QTextBrowser {"
+            "  background: #f8fafc;"
+            "  border: 1px solid #e2e8f0;"
+            "  border-radius: 8px;"
+            "  color: #334155;"
+            "}"
+        )
+        self.notes_box.setHtml(render_release_notes_html(info.notes))
+        layout.addWidget(self.notes_box)
 
         self.status_label = QLabel("", self)
         self.status_label.setStyleSheet("color: #2563eb; font-size: 12px;")
@@ -1549,6 +1648,15 @@ class MainWindow(QMainWindow):
         )
         h_head.addWidget(self.history_count_label)
         h_head.addStretch(1)
+        self.delete_selected_btn = QPushButton("删除选中", self)
+        self.delete_selected_btn.setObjectName("ghostBtn")
+        self.delete_selected_btn.setFixedHeight(25)
+        self.delete_selected_btn.setVisible(False)
+        self.delete_selected_btn.clicked.connect(
+            lambda _checked=False: self._delete_selected_history(confirm=True)
+        )
+        h_head.addWidget(self.delete_selected_btn)
+
         clear_btn = QPushButton("清空", self)
         clear_btn.setObjectName("ghostBtn")
         clear_btn.setFixedHeight(25)
@@ -1565,6 +1673,7 @@ class MainWindow(QMainWindow):
 
         self.history_list = HistoryListWidget(self)
         self.history_list.setObjectName("historyList")
+        self.history_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.history_list.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.history_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.history_list.setUniformItemSizes(False)
@@ -1573,6 +1682,8 @@ class MainWindow(QMainWindow):
         self._history_delegate = HistoryItemDelegate(self.history_list)
         self.history_list.setItemDelegate(self._history_delegate)
         self.history_list.itemClicked.connect(self._on_history_selected)
+        self.history_list.itemSelectionChanged.connect(self._on_history_selection_changed)
+        self.history_list.delete_requested.connect(self._delete_selected_history)
         self.history_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.history_list.customContextMenuRequested.connect(self._show_history_menu)
         h_layout.addWidget(self.history_list, 1)
@@ -2165,8 +2276,6 @@ class MainWindow(QMainWindow):
         keyword = self.history_search.text() if hasattr(self, "history_search") else ""
         records = self._store.list_records(limit=120, keyword=keyword)
         self.history_list.clear()
-        if hasattr(self, "history_count_label"):
-            self.history_count_label.setText(str(len(records)))
         for rec in records:
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, rec)
@@ -2174,6 +2283,66 @@ class MainWindow(QMainWindow):
             self.history_list.addItem(item)
             if select_id is not None and rec.id == select_id:
                 self.history_list.setCurrentItem(item)
+        self._on_history_selection_changed()
+
+    def _get_selected_history_records(self) -> list[HistoryRecord]:
+        """按列表显示顺序返回当前选中的所有历史记录。"""
+        selected_rows = sorted(
+            (self.history_list.row(it), it) for it in self.history_list.selectedItems()
+        )
+        records: list[HistoryRecord] = []
+        for _row, it in selected_rows:
+            rec = it.data(Qt.ItemDataRole.UserRole)
+            if isinstance(rec, HistoryRecord):
+                records.append(rec)
+        return records
+
+    def _on_history_selection_changed(self) -> None:
+        total = self.history_list.count()
+        sel_count = len(self.history_list.selectedItems())
+        if hasattr(self, "history_count_label"):
+            if sel_count >= 2:
+                self.history_count_label.setText(f"已选 {sel_count} / {total}")
+            else:
+                self.history_count_label.setText(str(total))
+        if hasattr(self, "delete_selected_btn"):
+            self.delete_selected_btn.setVisible(sel_count >= 2)
+            if sel_count >= 2:
+                self.delete_selected_btn.setText(f"删除({sel_count})")
+
+    def _delete_selected_history(self, *, confirm: bool = True) -> None:
+        records = self._get_selected_history_records()
+        if not records:
+            return
+        if confirm and len(records) >= 2:
+            reply = QMessageBox.question(
+                self,
+                "批量删除历史记录",
+                f"确定要删除选中的 {len(records)} 条识别历史及缓存截图吗？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        del_ids = [r.id for r in records]
+        self._store.delete_records(del_ids)
+        if self._current_record_id in del_ids:
+            self._current_record_id = None
+            self.save_edit_btn.setEnabled(False)
+        self._reload_history()
+        self.status_bar.showMessage(f"已删除 {len(del_ids)} 条历史记录", 3000)
+
+    def _copy_history_records(self, records: list[HistoryRecord], mode: CopyFormat) -> None:
+        if not records:
+            return
+        sep = "\n\n" if mode in ("block", "equation") else "\n"
+        formatted = sep.join(format_latex(r.latex, mode) for r in records if r.latex.strip())
+        if not formatted:
+            return
+        QApplication.clipboard().setText(formatted)
+        if len(records) == 1:
+            self.status_bar.showMessage("已复制该条公式到剪贴板", 2500)
+        else:
+            self.status_bar.showMessage(f"已批量复制 {len(records)} 条公式到剪贴板", 3000)
 
     def _on_history_selected(self, item: QListWidgetItem) -> None:
         rec: HistoryRecord = item.data(Qt.ItemDataRole.UserRole)
@@ -2207,25 +2376,42 @@ class MainWindow(QMainWindow):
         item = self.history_list.itemAt(pos)
         if item is None:
             return
-        rec: HistoryRecord = item.data(Qt.ItemDataRole.UserRole)
+        # 若右键点击的项不在当前多选集合内，则切为仅选中该项；否则保留多选集合
+        if not item.isSelected():
+            self.history_list.clearSelection()
+            item.setSelected(True)
+            self.history_list.setCurrentItem(item)
+
+        records = self._get_selected_history_records()
+        if not records:
+            return
+
+        multi = len(records) > 1
+        suffix = f"（{len(records)} 条）" if multi else ""
+        prefix = "批量复制" if multi else "复制"
+
         menu = QMenu(self)
-        act_copy = menu.addAction("复制纯 LaTeX")
-        act_copy_inline = menu.addAction("复制 $...$")
-        act_copy_block = menu.addAction("复制 $$...$$")
+        act_copy = menu.addAction(f"{prefix}纯 LaTeX{suffix}")
+        act_copy_inline = menu.addAction(f"{prefix} $...${suffix}")
+        act_copy_block = menu.addAction(f"{prefix} $$...$${suffix}")
+        act_copy_eq = menu.addAction(f"{prefix} equation{suffix}")
         menu.addSeparator()
-        act_del = menu.addAction("删除此条记录")
+        act_select_all = menu.addAction("全选历史记录")
+        act_del = menu.addAction(f"删除选中的 {len(records)} 条记录" if multi else "删除此条记录")
+
         chosen = menu.exec(self.history_list.mapToGlobal(pos))
         if chosen == act_copy:
-            QApplication.clipboard().setText(format_latex(rec.latex, "raw"))
+            self._copy_history_records(records, "raw")
         elif chosen == act_copy_inline:
-            QApplication.clipboard().setText(format_latex(rec.latex, "inline"))
+            self._copy_history_records(records, "inline")
         elif chosen == act_copy_block:
-            QApplication.clipboard().setText(format_latex(rec.latex, "block"))
+            self._copy_history_records(records, "block")
+        elif chosen == act_copy_eq:
+            self._copy_history_records(records, "equation")
+        elif chosen == act_select_all:
+            self.history_list.selectAll()
         elif chosen == act_del:
-            self._store.delete_record(rec.id)
-            if self._current_record_id == rec.id:
-                self._current_record_id = None
-            self._reload_history()
+            self._delete_selected_history(confirm=multi)
 
     def _clear_history(self) -> None:
         reply = QMessageBox.question(

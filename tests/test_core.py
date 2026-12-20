@@ -696,10 +696,11 @@ def test_native_mathjax_svg_preview_rendering() -> None:
     bundle = resolve_mathjax_bundle()
     assert bundle.is_file()
 
-    # 复杂公式 + 高根号/大括号/范数/长箭头/中文 \text + cases + aligned 均应离线生成无嵌套的合法 QtSvg
+    # 复杂公式 + 高根号/立方根/大括号/范数/长箭头/中文 \text + cases + aligned 均应离线生成无嵌套的合法 QtSvg
     for tex in (
         r"\frac{\sum_{i=1}^{n}(X_i-\bar{X})(Y_i-\bar{Y})}{\sqrt{\sum_{i=1}^{n}(X_i-\bar{X})^2}}",
         r"u_{c}(Y)=\sqrt{\sum_{i=1}^{M}\left(\frac{\partial f}{\partial x_{i}}u(x_{i})\right)^{2}}",
+        r"\sqrt[3]{\sum_{i=1}^{M}\frac{\partial f}{\partial x_i}}",
         r"f(x) = \begin{cases} x^2 + 1, & \text{当 } x \ge 0 \\ -x, & \text{当 } x < 0 \end{cases}",
         r"\left\| \begin{pmatrix} a \\ b \\ c \\ d \\ e \end{pmatrix} \right\|",
         r"A \xrightarrow{\text{高温高压}} B",
@@ -712,6 +713,14 @@ def test_native_mathjax_svg_preview_rendering() -> None:
         assert res.width > 10 and res.height > 10
         renderer = QSvgRenderer(QByteArray(res.svg.encode("utf-8")))
         assert renderer.isValid()
+
+    # 高根号拐角 E001 应与顶部横梁合并为单一闭合路径（不再残留重影 <rect>）
+    tall_sqrt = render_latex_to_svg(
+        r"u_{c}(Y)=\sqrt{\sum_{i=1}^{M}\left(\frac{\partial f}{\partial x_{i}}u(x_{i})\right)^{2}}",
+        display_mode=True,
+    )
+    assert 'data-c="E001"' in tall_sqrt.svg
+    assert 'x="1056"' not in tall_sqrt.svg
 
     # 语法错误应返回结构化错误而非崩溃
     bad = render_latex_to_svg(r"\frac{1}{", display_mode=True)
@@ -958,6 +967,52 @@ def test_updater_powershell_spawn_and_readme_changelog(tmp_path: Path) -> None:
     assert "README.md" in notes_151
     notes_150 = build_release.extract_changelog_notes("1.5.0")
     assert "Program Files" in notes_150
+
+    # 验证更新弹窗富文本渲染：移除裸 Markdown 符号并转义恶意 HTML
+    from formula_ocr.ui_main import render_release_notes_html
+
+    rendered = render_release_notes_html(
+        "- **修复渲染**：支持 `<svg>` 与 **粗体**\n  - 子项说明 `<script>alert(1)</script>`"
+    )
+    assert "**" not in rendered
+    assert "`<svg>`" not in rendered
+    assert "<b style='color:#0f172a;'>修复渲染</b>" in rendered
+    assert "&lt;svg&gt;" in rendered
+    assert "<script>" not in rendered
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered
+
+    # 验证历史列表支持 Ctrl/Shift 多选（ExtendedSelection）、批量复制与批量删除
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QAbstractItemView, QApplication
+    from formula_ocr.ui_main import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    store = HistoryStore(tmp_path / "hist_multi")
+    r1 = store.add_record("a + b", b"\x89PNG\r\n\x1a\n1", "cpu", 10)
+    r2 = store.add_record("c + d", b"\x89PNG\r\n\x1a\n2", "cpu", 12)
+    r3 = store.add_record("e + f", b"\x89PNG\r\n\x1a\n3", "cpu", 15)
+
+    win = MainWindow(app, config=AppConfig(auto_check_update=False), store=store, auto_preload=False)
+    assert win.history_list.selectionMode() == QAbstractItemView.SelectionMode.ExtendedSelection
+    assert win.history_list.count() == 3
+
+    # 模拟多选前 2 条并验证计数徽章、批量复制与批量删除
+    win.history_list.item(0).setSelected(True)
+    win.history_list.item(1).setSelected(True)
+    assert "已选 2 / 3" == win.history_count_label.text()
+    selected = win._get_selected_history_records()
+    assert [r.id for r in selected] == [r3.id, r2.id]
+
+    win._copy_history_records(selected, "inline")
+    assert QApplication.clipboard().text() == "$e + f$\n$c + d$"
+
+    win._delete_selected_history(confirm=False)
+    assert win.history_list.count() == 1
+    remaining = store.list_records()
+    assert [r.id for r in remaining] == [r1.id]
+    win.preview_widget.cleanup()
+    win.close()
 
 
 def test_updater_proxy_routing_and_parallel_chunk_download(monkeypatch, tmp_path: Path) -> None:

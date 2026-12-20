@@ -480,15 +480,29 @@ class HistoryStore:
             conn.commit()
 
     def delete_record(self, record_id: int) -> None:
+        self.delete_records([record_id])
+
+    def delete_records(self, record_ids: list[int]) -> int:
+        """批量删除指定 ID 的历史记录与对应截图文件，返回实际删除条数。"""
+        unique_ids = list(dict.fromkeys(int(i) for i in record_ids))
+        if not unique_ids:
+            return 0
+        placeholders = ",".join("?" for _ in unique_ids)
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT image_path FROM history WHERE id = ?",
-                (record_id,),
-            ).fetchone()
-            conn.execute("DELETE FROM history WHERE id = ?", (record_id,))
+            rows = conn.execute(
+                f"SELECT image_path FROM history WHERE id IN ({placeholders})",
+                unique_ids,
+            ).fetchall()
+            cur = conn.execute(
+                f"DELETE FROM history WHERE id IN ({placeholders})",
+                unique_ids,
+            )
             conn.commit()
-        if row and row["image_path"]:
-            self._safe_delete_image(str(row["image_path"]))
+            deleted = int(cur.rowcount or 0)
+        for row in rows:
+            if row["image_path"]:
+                self._safe_delete_image(str(row["image_path"]))
+        return deleted
 
     def clear(self) -> None:
         with self._connect() as conn:

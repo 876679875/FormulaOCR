@@ -1995,6 +1995,20 @@ class MainWindow(QMainWindow):
         self.image_view.set_source_pixmap(display_pixmap)
         self._current_record_id = None
         self.save_edit_btn.setEnabled(False)
+        self._preview_timer.stop()
+        self.history_list.clearSelection()
+
+        # 立即清空旧的 LaTeX 源码与渲染预览，防止识别期间仍显示上一张公式导致误解或误复制
+        self.latex_edit.blockSignals(True)
+        self.latex_edit.clear()
+        self.latex_edit.setPlaceholderText("正在识别新公式，请稍候...")
+        self.latex_edit.blockSignals(False)
+        if self._config.ocr_mode == "online" and self._config.online_api_key.strip():
+            model_hint = self._config.online_model.strip() or "在线模型"
+            self.preview_widget.show_loading(f"正在调用 {model_hint} 识别公式...")
+        else:
+            self.preview_widget.show_loading("正在本地离线识别公式...")
+
         self.meta_label.setText(f"{pil_img.width} × {pil_img.height} px · 识别中...")
         self.capture_btn.setEnabled(False)
         self.paste_btn.setEnabled(False)
@@ -2054,6 +2068,7 @@ class MainWindow(QMainWindow):
             self.hw_badge.setText("模型已就绪 · 本地离线")
 
         self.latex_edit.blockSignals(True)
+        self.latex_edit.setPlaceholderText("识别后的 LaTeX 公式代码将显示在这里...")
         self.latex_edit.setPlainText(result.latex)
         self.latex_edit.blockSignals(False)
         self._update_preview_now()
@@ -2102,6 +2117,8 @@ class MainWindow(QMainWindow):
         self.open_btn.setEnabled(True)
         self.retry_btn.setEnabled(self._last_image is not None)
         self.meta_label.setText("识别失败")
+        self.latex_edit.setPlaceholderText("识别后的 LaTeX 公式代码将显示在这里...")
+        self.preview_widget.set_latex("", display_mode=self.display_mode_check.isChecked())
         self.status_bar.showMessage(f"识别失败：{err}", 8000)
         QMessageBox.critical(
             self,

@@ -696,15 +696,19 @@ def test_native_mathjax_svg_preview_rendering() -> None:
     bundle = resolve_mathjax_bundle()
     assert bundle.is_file()
 
-    # 复杂公式 + 中文 \text + cases + aligned 均应离线生成合法 QtSvg
+    # 复杂公式 + 高根号/大括号/范数/长箭头/中文 \text + cases + aligned 均应离线生成无嵌套的合法 QtSvg
     for tex in (
         r"\frac{\sum_{i=1}^{n}(X_i-\bar{X})(Y_i-\bar{Y})}{\sqrt{\sum_{i=1}^{n}(X_i-\bar{X})^2}}",
+        r"u_{c}(Y)=\sqrt{\sum_{i=1}^{M}\left(\frac{\partial f}{\partial x_{i}}u(x_{i})\right)^{2}}",
         r"f(x) = \begin{cases} x^2 + 1, & \text{当 } x \ge 0 \\ -x, & \text{当 } x < 0 \end{cases}",
+        r"\left\| \begin{pmatrix} a \\ b \\ c \\ d \\ e \end{pmatrix} \right\|",
+        r"A \xrightarrow{\text{高温高压}} B",
         r"\begin{aligned} a &= b + c \\ d &= e \end{aligned}",
     ):
         res = render_latex_to_svg(tex, display_mode=True)
         assert res.ok and not res.empty
         assert "<svg" in res.svg and "currentColor" not in res.svg
+        assert res.svg.count("<svg") == 1  # 嵌套 <svg> 拉伸符号必须已拍平，防止 QtSvg 断线
         assert res.width > 10 and res.height > 10
         renderer = QSvgRenderer(QByteArray(res.svg.encode("utf-8")))
         assert renderer.isValid()
@@ -713,11 +717,14 @@ def test_native_mathjax_svg_preview_rendering() -> None:
     bad = render_latex_to_svg(r"\frac{1}{", display_mode=True)
     assert not bad.ok and bad.error
 
-    # 原生预览控件切换公式、清空、报错均应稳定工作
+    # 原生预览控件切换公式、加载中、清空、报错均应稳定工作
     widget = LatexPreviewWidget()
     widget.resize(600, 160)
     widget.set_latex(r"E = mc^2", display_mode=True)
     assert widget._stack.currentWidget() is widget._scroll
+    widget.show_loading("正在识别公式...")
+    assert widget._stack.currentWidget() is widget._message_page
+    assert "正在识别公式" in widget._message_label.text()
     widget.set_latex(r"\frac{1}{", display_mode=True)
     assert widget._stack.currentWidget() is widget._message_page
     assert "语法或渲染错误" in widget._message_label.text()

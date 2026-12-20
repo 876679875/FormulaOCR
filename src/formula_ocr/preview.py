@@ -11,6 +11,7 @@ import re
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 from PySide6.QtCore import QByteArray, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPalette
@@ -31,6 +32,185 @@ _VIEWBOX_RE = re.compile(r'viewBox="([^"]+)"')
 _WIDTH_ATTR_RE = re.compile(r'width="[^"]+"')
 _HEIGHT_ATTR_RE = re.compile(r'height="[^"]+"')
 _FONT_FAMILY_SERIF_RE = re.compile(r'font-family="serif"')
+_SCALE_RE = re.compile(r"scale\(\s*([-+0-9.eE]+)(?:[\s,]+([-+0-9.eE]+))?\s*\)")
+_PATH_TOKEN_RE = re.compile(
+    r"[MLHVQTCSZmlhvqtcsz]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
+)
+
+
+def _transform_and_clamp_path(
+    d: str,
+    *,
+    sx: float,
+    sy: float,
+    vx: float,
+    vy: float,
+    vw: float,
+    vh: float,
+    tx: float,
+    ty: float,
+) -> str:
+    """将 MathJax 拉伸符号的 path 坐标按 scale 缩放、裁剪到嵌套 viewBox 并平移到父坐标系。"""
+    tokens = _PATH_TOKEN_RE.findall(d or "")
+    out: list[str] = []
+    i = 0
+    cmd = ""
+    x_min, x_max = vx, vx + vw
+    y_min, y_max = vy, vy + vh
+
+    def _mx(val: float) -> str:
+        v = val * sx
+        if v < x_min:
+            v = x_min
+        elif v > x_max:
+            v = x_max
+        return f"{v + tx:g}"
+
+    def _my(val: float) -> str:
+        v = val * sy
+        if v < y_min:
+            v = y_min
+        elif v > y_max:
+            v = y_max
+        return f"{v + ty:g}"
+
+    try:
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok.isalpha():
+                cmd = tok
+                i += 1
+                if cmd in ("Z", "z"):
+                    out.append(cmd)
+                continue
+
+            if cmd in ("M", "L", "T"):
+                out.append(f"{cmd}{_mx(float(tokens[i]))} {_my(float(tokens[i + 1]))}")
+                i += 2
+                if cmd == "M":
+                    cmd = "L"
+            elif cmd == "H":
+                out.append(f"H{_mx(float(tokens[i]))}")
+                i += 1
+            elif cmd == "V":
+                out.append(f"V{_my(float(tokens[i]))}")
+                i += 1
+            elif cmd in ("Q", "S"):
+                out.append(
+                    f"{cmd}{_mx(float(tokens[i]))} {_my(float(tokens[i + 1]))} "
+                    f"{_mx(float(tokens[i + 2]))} {_my(float(tokens[i + 3]))}"
+                )
+                i += 4
+            elif cmd == "C":
+                out.append(
+                    f"C{_mx(float(tokens[i]))} {_my(float(tokens[i + 1]))} "
+                    f"{_mx(float(tokens[i + 2]))} {_my(float(tokens[i + 3]))} "
+                    f"{_mx(float(tokens[i + 4]))} {_my(float(tokens[i + 5]))}"
+                )
+                i += 6
+            else:
+                return ""
+    except (IndexError, ValueError):
+        return ""
+    return "".join(out)
+
+
+def _flatten_nested_svgs(svg_str: str) -> str:
+    """拍平 MathJax 在高根号/大括号/长箭头等拉伸符号中生成的嵌套 <svg>，兼容 QtSvg Tiny 1.2。"""
+    if svg_str.count("<svg") <= 1:
+        return svg_str
+    try:
+        ET.register_namespace("", "http://www.w3.org/2000/svg")
+        ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
+        root = ET.fromstring(svg_str)
+    except ET.ParseError:
+        return svg_str
+
+    ns = "{http://www.w3.org/2000/svg}"
+
+    def _walk(parent: ET.Element) -> None:
+        for idx, child in enumerate(list(parent)):
+            if child.tag in (f"{ns}svg", "svg"):
+                try:
+                    x = float(child.attrib.get("x", "0") or 0)
+                    y = float(child.attrib.get("y", "0") or 0)
+                    w = float(child.attrib.get("width", "0") or 0)
+                    h = float(child.attrib.get("height", "0") or 0)
+                    vb_parts = [float(v) for v in (child.attrib.get("viewBox", "") or "").split()]
+                except ValueError:
+                    vb_parts = []
+                    x = y = w = h = 0.0
+
+                sub_elems = list(child)
+                if len(vb_parts) == 4 and vb_parts[2] > 0 and vb_parts[3] > 0 and w > 0 and h > 0:
+                    vx, vy, vw, vh = vb_parts
+                    sx_vb = w / vw
+                    sy_vb = h / vh
+                    tx = x - vx * sx_vb
+                    ty = y - vy * sy_vb
+
+                    rewritten = ET.Element(f"{ns}g")
+                    can_clamp = (
+                        len(sub_elems) > 0
+                        and abs(sx_vb - 1.0) < 1e-3
+                        and abs(sy_vb - 1.0) < 1e-3
+                    )
+                    if can_clamp:
+                        for sub in sub_elems:
+                            if sub.tag not in (f"{ns}path", "path"):
+                                can_clamp = False
+                                break
+                            tf = (sub.attrib.get("transform") or "").strip()
+                            psx, psy = 1.0, 1.0
+                            if tf:
+                                m_sc = _SCALE_RE.fullmatch(tf)
+                                if not m_sc:
+                                    can_clamp = False
+                                    break
+                                psx = float(m_sc.group(1))
+                                psy = float(m_sc.group(2)) if m_sc.group(2) is not None else psx
+                            new_d = _transform_and_clamp_path(
+                                sub.attrib.get("d", ""),
+                                sx=psx,
+                                sy=psy,
+                                vx=vx,
+                                vy=vy,
+                                vw=vw,
+                                vh=vh,
+                                tx=tx,
+                                ty=ty,
+                            )
+                            if not new_d:
+                                can_clamp = False
+                                break
+                            new_attr = {
+                                k: v for k, v in sub.attrib.items() if k not in ("d", "transform")
+                            }
+                            new_attr["d"] = new_d
+                            ET.SubElement(rewritten, f"{ns}path", new_attr)
+
+                    if can_clamp:
+                        parent[idx] = rewritten
+                    else:
+                        t_str = f"translate({tx:g},{ty:g})"
+                        if abs(sx_vb - 1.0) > 1e-4 or abs(sy_vb - 1.0) > 1e-4:
+                            t_str += f" scale({sx_vb:g},{sy_vb:g})"
+                        g = ET.Element(f"{ns}g", {"transform": t_str})
+                        for sub in sub_elems:
+                            g.append(sub)
+                        parent[idx] = g
+                        _walk(g)
+                else:
+                    g = ET.Element(f"{ns}g")
+                    for sub in sub_elems:
+                        g.append(sub)
+                    parent[idx] = g
+                    _walk(g)
+            else:
+                _walk(child)
+
+    _walk(root)
+    return ET.tostring(root, encoding="unicode")
 
 
 def resolve_mathjax_bundle() -> Path:
@@ -54,6 +234,8 @@ def normalize_mathjax_svg(
         s = s.replace("<svg ", '<svg xmlns:xlink="http://www.w3.org/1999/xlink" ', 1)
     # 替换 MathJax 默认兜底 serif 字体，确保 \text{中文} 在 Windows 下清晰渲染
     s = _FONT_FAMILY_SERIF_RE.sub('font-family="Microsoft YaHei UI, SimSun, serif"', s)
+    # 拍平高根号/大括号/长箭头等拉伸符号的嵌套 <svg>，彻底修复 QtSvg 断线问题
+    s = _flatten_nested_svgs(s)
 
     # MathJax SVG 坐标单位约 1000 单位 = 1em；换算为舒适清晰的逻辑像素尺寸
     unit_scale = 0.025 if display_mode else 0.022
@@ -376,6 +558,18 @@ class LatexPreviewWidget(QWidget):
             self._show_error("SVG 矢量图加载失败，请检查公式语法。")
             return
         self._stack.setCurrentWidget(self._scroll)
+
+    def show_loading(self, message: str = "正在识别公式，请稍候...") -> None:
+        """识别新公式进行中时立即清空旧预览，展示加载中状态，避免新图配旧公式造成误导。"""
+        if self._cleaned_up:
+            return
+        self._pending_tex = ""
+        self._canvas.clear_svg()
+        self._message_label.setStyleSheet(
+            "color: #2563eb; font-size: 14px; font-weight: 500; background: transparent; border: none;"
+        )
+        self._message_label.setText(message)
+        self._stack.setCurrentWidget(self._message_page)
 
     def set_latex(self, tex: str, display_mode: bool = True) -> None:
         self._pending_tex = tex or ""

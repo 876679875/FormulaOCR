@@ -1265,6 +1265,7 @@ function Show-Alert([string]$title, [string]$body, [int]$icon) {{
     }} catch {{}}
 }}
 
+$exitCode = 0
 try {{
     Write-Log "Updater started. Waiting for PID $oldPid to exit..."
     $exited = $false
@@ -1281,46 +1282,60 @@ try {{
     if (-not $exited) {{
         Write-Log "ERROR: Timed out waiting for PID $oldPid to exit. Aborting installation."
         Show-Alert 'FormulaOCR 更新中止' ("等待旧版本退出超时，已中止自动安装。`n请手动关闭 FormulaOCR 后再运行安装包：`n" + $installer + "`n`n日志：" + $logFile) 48
-        exit 2
-    }}
-
-    Start-Sleep -Milliseconds 700
-
-    $dirArg = '/DIR="' + $installDir + '"'
-    $logArg = '/LOG="' + $innoLog + '"'
-    $args = @('/SILENT', '/SP-', '/SUPPRESSMSGBOXES', '/NORESTART', '/RESTARTEXITCODE=3010', '/CLOSEAPPLICATIONS', $logArg, $dirArg)
-    Write-Log ("Launching installer: " + $installer + " " + ($args -join ' '))
-
-    $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash
-    if ($actualHash -ne '{expected_sha256.strip().lower()}') {{
-        Write-Log 'ERROR: Installer SHA-256 mismatch.'
-        Show-Alert 'FormulaOCR 更新中止' '安装包 SHA-256 校验不匹配，文件可能已被替换。请重新下载。' 16
-        exit 3
-    }}
-    $p = Start-Process -FilePath $installer -ArgumentList $args -Wait -PassThru
-    $code = $p.ExitCode
-    Write-Log ("Installer exited with code: " + $code)
-
-    if ($code -eq 0) {{
-        Remove-Item -Path $installer -Force -ErrorAction SilentlyContinue
-        if (Test-Path $appExe) {{
-            Write-Log "Installation succeeded. Starting FormulaOCR..."
-            Start-Process -FilePath $appExe -WorkingDirectory $installDir
-        }}
-    }} elseif ($code -eq 3010) {{
-        Write-Log "Installation completed but Windows restart is required (exit 3010)."
-        Remove-Item -Path $installer -Force -ErrorAction SilentlyContinue
-        Show-Alert 'FormulaOCR 更新需重启系统' '新版文件已安装，需要重启电脑以完成系统文件替换。重启后再打开 FormulaOCR 即可。' 64
+        $exitCode = 2
     }} else {{
-        Write-Log ("ERROR: Installer failed with exit code " + $code + ". Keeping installer for diagnostics.")
-        Show-Alert 'FormulaOCR 更新失败' ("安装程序返回错误码：" + $code + "`n已保留安装包供手动运行：`n" + $installer + "`n`n详细日志：" + $innoLog) 16
+        Start-Sleep -Milliseconds 700
+
+        $dirArg = '/DIR="' + $installDir + '"'
+        $logArg = '/LOG="' + $innoLog + '"'
+        $args = @('/SILENT', '/SP-', '/SUPPRESSMSGBOXES', '/NORESTART', '/RESTARTEXITCODE=3010', '/CLOSEAPPLICATIONS', $logArg, $dirArg)
+        Write-Log ("Launching installer: " + $installer + " " + ($args -join ' '))
+
+        # 直接使用 .NET CLR 流式计算 SHA-256，避免父进程为 pwsh 7 时 PSModulePath 污染导致 Get-FileHash 模块加载失败。
+        $actualHash = ''
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $fs = $null
+        try {{
+            $fs = [System.IO.File]::OpenRead($installer)
+            $actualHash = [System.BitConverter]::ToString($sha.ComputeHash($fs)).Replace('-', '').ToLowerInvariant()
+        }} finally {{
+            if ($null -ne $fs) {{ $fs.Dispose() }}
+            $sha.Dispose()
+        }}
+        if ($actualHash -ne '{expected_sha256.strip().lower()}') {{
+            Write-Log 'ERROR: Installer SHA-256 mismatch.'
+            Show-Alert 'FormulaOCR 更新中止' '安装包 SHA-256 校验不匹配，文件可能已被替换。请重新下载。' 16
+            $exitCode = 3
+        }} else {{
+            $p = Start-Process -FilePath $installer -ArgumentList $args -Wait -PassThru
+            $code = $p.ExitCode
+            Write-Log ("Installer exited with code: " + $code)
+
+            if ($code -eq 0) {{
+                Remove-Item -Path $installer -Force -ErrorAction SilentlyContinue
+                if (Test-Path $appExe) {{
+                    Write-Log "Installation succeeded. Starting FormulaOCR..."
+                    Start-Process -FilePath $appExe -WorkingDirectory $installDir
+                }}
+            }} elseif ($code -eq 3010) {{
+                Write-Log "Installation completed but Windows restart is required (exit 3010)."
+                Remove-Item -Path $installer -Force -ErrorAction SilentlyContinue
+                Show-Alert 'FormulaOCR 更新需重启系统' '新版文件已安装，需要重启电脑以完成系统文件替换。重启后再打开 FormulaOCR 即可。' 64
+            }} else {{
+                Write-Log ("ERROR: Installer failed with exit code " + $code + ". Keeping installer for diagnostics.")
+                Show-Alert 'FormulaOCR 更新失败' ("安装程序返回错误码：" + $code + "`n已保留安装包供手动运行：`n" + $installer + "`n`n详细日志：" + $innoLog) 16
+                $exitCode = 1
+            }}
+        }}
     }}
 }} catch {{
     Write-Log ("Updater exception: " + $_.Exception.Message)
     Show-Alert 'FormulaOCR 更新异常' ("自动更新脚本发生异常：`n" + $_.Exception.Message + "`n`n日志：" + $logFile) 16
+    $exitCode = 1
 }} finally {{
     Remove-Item -Path $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
 }}
+exit $exitCode
 """
 
 

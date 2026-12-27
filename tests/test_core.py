@@ -411,9 +411,9 @@ def test_updater_github_release_fallback_and_download(monkeypatch, tmp_path: Pat
         log_path=tmp_path / "updater.log",
         inno_log_path=tmp_path / "inno.log",
     )
-    assert script.index("if (-not $exited)") < script.index("Get-FileHash -Algorithm SHA256") < script.index("Start-Process")
+    assert script.index("if (-not $exited)") < script.index("[System.Security.Cryptography.SHA256]::Create()") < script.index("Start-Process")
     assert f"$actualHash -ne '{expected_sha}'" in script
-    assert "exit 3" in script
+    assert "$exitCode = 3" in script and "exit $exitCode" in script
     assert "/SILENT" in script
     assert "/RESTARTEXITCODE=3010" in script
     assert "/DIR=" in script
@@ -2007,20 +2007,35 @@ def test_updater_rechecks_file_after_process_exit(tmp_path, monkeypatch):
         patch.setattr(upd.subprocess, "Popen", MagicMock())
         script = upd.launch_installer_after_exit(package, expected_sha256=digest)
     package.write_bytes(b"changed after verification")
-    # 保留实际等待与哈希分支，仅替换进程查询、弹窗和启动操作。
-    source = script.read_text(encoding="utf-8-sig")
-    begin = source.index("function Show-Alert")
-    end = source.index('    Write-Log "Updater started')
-    source = source[:begin] + """
-function Get-Process { return $null }
-function Show-Alert { Write-Output 'alert' }
-function Start-Process { Write-Output 'launched' }
-try {
+    # 保留实际等待、CLR 哈希计算与退出码逻辑，仅替换进程查询、弹窗和启动操作。
+    def _patch_script(script_path: Path) -> None:
+        source = script_path.read_text(encoding="utf-8-sig")
+        begin = source.index("function Show-Alert")
+        end = source.index("$exitCode = 0")
+        patched = source[:begin] + """function Get-Process { return $null }
+function Show-Alert([string]$title, [string]$body, [int]$icon) { [Console]::Out.WriteLine('alert:' + $title + ':' + $body) }
+function Start-Process { [Console]::Out.WriteLine('launched'); return [pscustomobject]@{ ExitCode = 0 } }
+
 """ + source[end:]
-    script.write_text(source, encoding="utf-8-sig")
+        script_path.write_text(patched, encoding="utf-8-sig")
+
+    _patch_script(script)
     result = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
-        cwd=tmp_path, capture_output=True, timeout=10,
+        cwd=tmp_path, capture_output=True, timeout=15,
     )
-    assert result.returncode == 3
-    assert b"alert" in result.stdout and b"launched" not in result.stdout
+    assert result.returncode == 3, (result.returncode, result.stdout, result.stderr)
+    assert b"SHA-256" in result.stdout and b"launched" not in result.stdout
+
+    # 校验通过路径：文件未被篡改时应正常启动安装并返回 0。
+    package.write_bytes(b"verified")
+    with monkeypatch.context() as patch:
+        patch.setattr(upd.subprocess, "Popen", MagicMock())
+        ok_script = upd.launch_installer_after_exit(package, expected_sha256=digest)
+    _patch_script(ok_script)
+    ok_result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(ok_script)],
+        cwd=tmp_path, capture_output=True, timeout=15,
+    )
+    assert ok_result.returncode == 0, (ok_result.returncode, ok_result.stdout, ok_result.stderr)
+    assert b"launched" in ok_result.stdout and b"alert:" not in ok_result.stdout

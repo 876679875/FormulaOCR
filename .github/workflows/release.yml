@@ -132,9 +132,9 @@ jobs:
             "",
             "### 安装说明",
             ("- **首次安装**：下载并运行 ``FormulaOCR-v" + $env:REL_VERSION + "-Setup.exe``（内置离线模型，开箱即用）。"),
-            ("- **已安装旧版**：在软件内点击「检查更新」自动升级，或直接运行 ``FormulaOCR-v" + $env:REL_VERSION + "-Update.exe``（仅覆盖程序本体，保留本地配置与历史记录）。"),
+            ("- **已安装旧版**：推荐在软件内点击「检查更新」。仅当运行库版本与本次发布一致（" + $env:REL_REV + "）时，才可手动运行 ``FormulaOCR-v" + $env:REL_VERSION + "-Update.exe``。版本不同或无法确认时，请下载完整的 Setup.exe 覆盖安装。"),
             "",
-            ("<!-- runtime_revision:" + $env:REL_REV + " -->")
+            ("<!-- runtime_revision: " + $env:REL_REV + " -->")
           )
           Set-Content -Path release_out/release_body.md -Value ($lines -join "`n") -Encoding UTF8
 
@@ -164,6 +164,17 @@ jobs:
           git checkout -B main origin/main
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          if (Test-Path -LiteralPath latest.json) {
+            function Read-ManifestVersion([string]$path) {
+              $version = (Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json).version
+              if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version in $path" }
+              return [version]$version
+            }
+            if ((Read-ManifestVersion 'release_out/latest.json') -lt (Read-ManifestVersion 'latest.json')) {
+              Write-Warning "Skipping older release $env:REL_TAG to preserve the newer main manifest."
+              exit 0
+            }
+          }
           Copy-Item -Force release_out/latest.json latest.json
           $changed = git status --porcelain latest.json
           if ($changed) {

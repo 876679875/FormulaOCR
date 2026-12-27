@@ -9,6 +9,7 @@ import re
 import time
 from dataclasses import dataclass
 from typing import Literal
+from urllib.parse import urlsplit
 
 import requests
 from PIL import Image
@@ -180,6 +181,32 @@ class OnlineOCRError(RuntimeError):
         self.detail = detail
         self.status_code = status_code
         super().__init__(user_message)
+
+
+def validate_online_base_url(base_url: str) -> str:
+    """仅允许 HTTPS，明确指定本机回环地址时可用 HTTP。"""
+    url = (base_url or "").strip().rstrip("/")
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+        if (not parsed.hostname or parsed.username is not None or port == 0
+                or re.search(r"[\s\\\x00-\x1f]", url) or parsed.netloc.endswith(":")):
+            raise ValueError
+    except ValueError as exc:
+        raise OnlineOCRError("config", "API Base URL 格式无效，请检查主机名和端口。") from exc
+    if parsed.scheme == "https":
+        return url
+    if parsed.scheme == "http" and re.fullmatch(
+        r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?", parsed.netloc, re.IGNORECASE
+    ):
+        return url
+    raise OnlineOCRError("config", "API Base URL 必须使用 HTTPS，仅 localhost、127.0.0.1 或 [::1] 可使用 HTTP。")
+
+
+def _reject_redirect(resp: requests.Response) -> None:
+    if 300 <= resp.status_code < 400:
+        raise OnlineOCRError("response", "接口返回重定向，已停止发送。请直接填写最终的 API Base URL。",
+                             status_code=resp.status_code)
 
 
 def detect_preset_id(base_url: str) -> str:
@@ -517,6 +544,7 @@ def test_online_connection(
     if not clean_url or not clean_key:
         raise OnlineOCRError("config", "请先填写 API Base URL 和 API Key。")
 
+    clean_url = validate_online_base_url(clean_url)
     target_model = (model or "").strip() or infer_default_model(clean_url)
     if not target_model:
         models = fetch_available_models(clean_url, clean_key, timeout=min(timeout, 12))
@@ -553,13 +581,28 @@ def test_online_connection(
 
     t0 = time.perf_counter()
     try:
-        resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout)
+        resp = requests.post(endpoint, headers=headers, json=payload, timeout=timeout, allow_redirects=False)
     except Exception as exc:
         raise classify_request_exception(exc, timeout) from exc
 
     elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+    _reject_redirect(resp)
     if resp.status_code != 200:
         raise classify_http_error(resp.status_code, resp.text, resp.reason)
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise OnlineOCRError("response", "连接测试未收到合法 JSON 响应。") from exc
+    field = "content" if is_anthropic_endpoint(clean_url) else "choices"
+    if not isinstance(data, dict) or "error" in data:
+        raise OnlineOCRError("response", "连接测试返回错误或无效的 JSON 对象。")
+    items = data.get(field)
+    first = items[0] if isinstance(items, list) and items else None
+    if not isinstance(first, dict) or not (
+        isinstance(first.get("message"), dict) if field == "choices"
+        else first.get("type") == "text" and isinstance(first.get("text"), str)
+    ):
+        raise OnlineOCRError("response", f"连接测试响应缺少有效的 {field} 字段。")
 
     return f"连接成功！模型 {target_model} 可正常调用（响应 {elapsed_ms} ms）"
 
@@ -586,6 +629,7 @@ def fetch_available_models(
     if not base_url.strip() or not api_key.strip():
         raise ValueError("请先填写 API Base URL 和 API Key")
 
+    base_url = validate_online_base_url(base_url)
     if is_anthropic_endpoint(base_url):
         headers = {
             "x-api-key": api_key.strip(),
@@ -597,7 +641,8 @@ def fetch_available_models(
     last_err = ""
     for url in _build_models_endpoints(base_url):
         try:
-            resp = requests.get(url, headers=headers, timeout=timeout)
+            resp = requests.get(url, headers=headers, timeout=timeout, allow_redirects=False)
+            _reject_redirect(resp)
             if resp.status_code != 200:
                 last_err = classify_http_error(resp.status_code, resp.text, resp.reason).user_message
                 continue
@@ -613,6 +658,8 @@ def fetch_available_models(
                 if ranked:
                     return ranked
             last_err = "接口返回模型列表为空"
+        except OnlineOCRError:
+            raise
         except Exception as exc:
             last_err = classify_request_exception(exc, timeout).user_message
 
@@ -662,6 +709,8 @@ class OnlineFormulaOCR:
             if models:
                 self.model = models[0]
                 return self.model
+        except OnlineOCRError:
+            raise
         except Exception:
             pass
 
@@ -679,16 +728,18 @@ class OnlineFormulaOCR:
         reasoning_keys: list[str],
     ) -> requests.Response:
         try:
-            resp = requests.post(endpoint, headers=headers, json=payload, timeout=self.timeout)
+            resp = requests.post(endpoint, headers=headers, json=payload, timeout=self.timeout, allow_redirects=False)
         except Exception as exc:
             raise classify_request_exception(exc, self.timeout) from exc
 
+        _reject_redirect(resp)
         if reasoning_keys and _is_reasoning_param_rejected(resp.status_code, resp.text):
             retry_payload = {k: v for k, v in payload.items() if k not in reasoning_keys}
             try:
-                resp = requests.post(endpoint, headers=headers, json=retry_payload, timeout=self.timeout)
+                resp = requests.post(endpoint, headers=headers, json=retry_payload, timeout=self.timeout, allow_redirects=False)
             except Exception as exc:
                 raise classify_request_exception(exc, self.timeout) from exc
+            _reject_redirect(resp)
         return resp
 
     def recognize(
@@ -700,6 +751,7 @@ class OnlineFormulaOCR:
         if not self.is_configured:
             raise ValueError("尚未在设置中填写 API Base URL 和 API Key")
 
+        self.base_url = validate_online_base_url(self.base_url)
         model_name = self._resolve_model_name(progress_cb=progress_cb)
 
         if progress_cb:
@@ -790,6 +842,8 @@ class OnlineFormulaOCR:
 
         data = resp.json()
         if use_anthropic:
+            if data.get("stop_reason") == "max_tokens":
+                raise OnlineOCRError("response", "在线识别达到输出长度上限，公式已被截断。")
             blocks = data.get("content")
             if not isinstance(blocks, list) or not blocks:
                 raise RuntimeError("Anthropic 接口未返回有效 content 内容块")
@@ -807,6 +861,8 @@ class OnlineFormulaOCR:
                 raise RuntimeError("在线接口未返回有效 choices")
 
             first_choice = choices[0] if isinstance(choices[0], dict) else {}
+            if first_choice.get("finish_reason") == "length":
+                raise OnlineOCRError("response", "在线识别达到输出长度上限，公式已被截断。")
             message = first_choice.get("message")
             if not isinstance(message, dict):
                 raise RuntimeError("在线接口返回缺少有效的 message 对象")

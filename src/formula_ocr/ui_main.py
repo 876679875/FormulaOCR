@@ -7,11 +7,12 @@ import io
 import re
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Callable
 
 from PIL import Image
-from PySide6.QtCore import QBuffer, QIODevice, QRect, QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QBuffer, QEvent, QIODevice, QRect, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -63,16 +64,18 @@ from PySide6.QtWidgets import (
 
 from . import __display_version__, __version__
 from .hotkey import GlobalHotkeyManager, parse_hotkey
-from .ocr_engine import FormulaOCREngine, RecognizeResult
+from .ocr_engine import FormulaOCREngine, RecognizeResult, StaleModelLoadError
 from .online_ocr import (
     ONLINE_API_PRESETS,
     REASONING_EFFORT_OPTIONS,
     OnlineFormulaOCR,
+    OnlineOCRError,
     detect_preset_id,
     fetch_available_models,
     get_preset_by_id,
     infer_default_model,
     test_online_connection,
+    validate_online_base_url,
 )
 from .preview import LatexPreviewWidget
 from .screenshot import MultiScreenCaptureController
@@ -96,19 +99,38 @@ from .updater import (
     launch_installer_after_exit,
 )
 
-# 保持正在收尾的后台 QThread 强引用直至 finished，防止弹窗关闭后销毁运行中线程触发 Qt 崩溃
-_RETAINED_THREADS: set[QThread] = set()
+# 所有工作线程在启动前登记，弹窗销毁不影响线程的生命周期。
+_ACTIVE_WORKERS: set[QThread] = set()
 
 
-def _retain_thread_until_finished(worker: QThread | None) -> None:
-    if worker is None or not worker.isRunning():
-        return
-    _RETAINED_THREADS.add(worker)
+def _start_worker(worker: QThread) -> None:
+    ref = weakref.ref(worker)
 
     def _release() -> None:
-        _RETAINED_THREADS.discard(worker)
+        thread = ref()
+        if thread is not None:
+            thread.wait()
+            _ACTIVE_WORKERS.discard(thread)
 
-    worker.finished.connect(_release)
+    _ACTIVE_WORKERS.add(worker)
+    worker.finished.connect(_release, Qt.ConnectionType.QueuedConnection)
+    try:
+        worker.start()
+    except Exception:
+        _ACTIVE_WORKERS.discard(worker)
+        raise
+
+
+def cancel_and_wait_for_workers() -> None:
+    workers = tuple(_ACTIVE_WORKERS)
+    for worker in workers:
+        worker.requestInterruption()
+        cancel_fn = getattr(worker, "cancel", None)
+        if callable(cancel_fn):
+            cancel_fn()
+    for worker in workers:
+        worker.wait()
+        _ACTIVE_WORKERS.discard(worker)
 
 
 def create_app_icon() -> QIcon:
@@ -191,6 +213,8 @@ class _ModelLoadWorker(QThread):
         try:
             device = self._engine.load(progress_cb=self.progress.emit)
             self.finished_ok.emit(device, self._engine.fallback_reason)
+        except StaleModelLoadError:
+            return
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -247,6 +271,8 @@ class _RecognizeWorker(QThread):
             else:
                 fallback_note = "尚未配置在线 API Key，本次已自动使用本地离线模型完成识别。"
 
+        if self.isInterruptionRequested():
+            return
         try:
             res = self._engine.recognize(
                 self._image,
@@ -276,6 +302,7 @@ class ImageDropLabel(QLabel):
         self.setAcceptDrops(True)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setMinimumHeight(130)
+        self.setTextFormat(Qt.TextFormat.PlainText)
         self.setText("按全局快捷键截图、Ctrl+V 粘贴图片，或直接拖入公式图片")
         self.setWordWrap(True)
         self.setStyleSheet(
@@ -330,14 +357,18 @@ class ImageDropLabel(QLabel):
                 return
 
 
-class _FetchModelsWorker(QThread):
-    finished_ok = Signal(list)
-    failed = Signal(str)
-
-    def __init__(self, base_url: str, api_key: str) -> None:
+class _ProviderWorker(QThread):
+    def __init__(self, base_url: str, api_key: str, provider_id: str, generation: int) -> None:
         super().__init__()
         self._base_url = base_url
         self._api_key = api_key
+        self.provider_id = provider_id
+        self.request_generation = generation
+
+
+class _FetchModelsWorker(_ProviderWorker):
+    finished_ok = Signal(list)
+    failed = Signal(str)
 
     def run(self) -> None:
         try:
@@ -347,14 +378,14 @@ class _FetchModelsWorker(QThread):
             self.failed.emit(str(exc))
 
 
-class _TestConnectionWorker(QThread):
+class _TestConnectionWorker(_ProviderWorker):
     finished_ok = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, base_url: str, api_key: str, model: str, timeout: int) -> None:
-        super().__init__()
-        self._base_url = base_url
-        self._api_key = api_key
+    def __init__(
+        self, base_url: str, api_key: str, provider_id: str, generation: int, model: str, timeout: int
+    ) -> None:
+        super().__init__(base_url, api_key, provider_id, generation)
         self._model = model
         self._timeout = timeout
 
@@ -552,13 +583,22 @@ class _UpdateCheckWorker(QThread):
     def __init__(self, github_mirror: str = "") -> None:
         super().__init__()
         self._github_mirror = github_mirror
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
 
     def run(self) -> None:
         try:
-            res = check_for_updates(github_mirror=self._github_mirror)
-            self.finished_ok.emit(res)
+            res = check_for_updates(
+                github_mirror=self._github_mirror,
+                cancel_event=self._cancel_event,
+            )
+            if not self._cancel_event.is_set():
+                self.finished_ok.emit(res)
         except Exception as exc:
-            self.failed.emit(str(exc))
+            if not self._cancel_event.is_set():
+                self.failed.emit(str(exc))
 
 
 class _UpdateDownloadWorker(QThread):
@@ -584,7 +624,8 @@ class _UpdateDownloadWorker(QThread):
                 progress_cb=lambda cur, tot, msg: self.progress.emit(cur, tot, msg),
                 cancel_event=self._cancel_event,
             )
-            self.finished_ok.emit(str(path))
+            if not self._cancel_event.is_set():
+                self.finished_ok.emit(str(path))
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -705,6 +746,7 @@ class UpdateDialog(QDialog):
             f"FormulaOCR 已有新版本：v{__version__}  →  v{info.version}",
             self,
         )
+        title.setTextFormat(Qt.TextFormat.PlainText)
         title.setStyleSheet("font-size: 15px; font-weight: 600; color: #0f172a;")
         layout.addWidget(title)
 
@@ -712,6 +754,7 @@ class UpdateDialog(QDialog):
             f"更新包：{asset.name}（{pkg_label}，{_format_size(asset.size)}）· 升级会自动保留本地配置与历史记录",
             self,
         )
+        sub.setTextFormat(Qt.TextFormat.PlainText)
         sub.setStyleSheet("color: #475569; font-size: 12px;")
         sub.setWordWrap(True)
         layout.addWidget(sub)
@@ -734,6 +777,7 @@ class UpdateDialog(QDialog):
         layout.addWidget(self.notes_box)
 
         self.status_label = QLabel("", self)
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
         self.status_label.setStyleSheet("color: #2563eb; font-size: 12px;")
         self.status_label.setVisible(False)
         layout.addWidget(self.status_label)
@@ -783,7 +827,6 @@ class UpdateDialog(QDialog):
                 worker.failed.disconnect()
             except Exception:
                 pass
-            _retain_thread_until_finished(worker)
             self._dl_worker = None
 
     def _on_skip(self) -> None:
@@ -791,10 +834,14 @@ class UpdateDialog(QDialog):
         self.reject()
 
     def _on_primary_clicked(self) -> None:
-        if self._dl_worker is not None and self._dl_worker.isRunning():
+        if self._dl_worker is not None:
+            # 即便线程已退出，成功信号仍可能在 GUI 事件队列里。
+            self._cancelled = True
             self._dl_worker.cancel()
             self.action_btn.setEnabled(False)
             self.status_label.setText("正在取消下载...")
+            if not self._dl_worker.isRunning():
+                self._finish_cancellation()
             return
 
         self._cancelled = False
@@ -812,16 +859,25 @@ class UpdateDialog(QDialog):
 
         worker = _UpdateDownloadWorker(self._info, self._github_mirror)
         self._dl_worker = worker
-        worker.progress.connect(
-            lambda cur, tot, msg, w=worker: self._on_download_progress(w, cur, tot, msg)
-        )
-        worker.finished_ok.connect(
-            lambda p, w=worker: self._on_download_done(w, p)
-        )
-        worker.failed.connect(
-            lambda err, w=worker: self._on_download_failed(w, err)
-        )
-        worker.start()
+        worker.progress.connect(self._download_progress)
+        worker.finished_ok.connect(self._download_done)
+        worker.failed.connect(self._download_failed)
+        worker.finished.connect(self._finish_cancellation)
+        _start_worker(worker)
+
+    def _finish_cancellation(self) -> None:
+        if self._cancelled and self._dl_worker is not None and not self._dl_worker.isRunning():
+            self._dl_worker = None
+            self._reset_after_error("已取消下载")
+
+    def _download_progress(self, current: int, total: int, message: str) -> None:
+        self._on_download_progress(self.sender(), current, total, message)
+
+    def _download_done(self, path: str) -> None:
+        self._on_download_done(self.sender(), path)
+
+    def _download_failed(self, err: str) -> None:
+        self._on_download_failed(self.sender(), err)
 
     def _on_download_progress(
         self,
@@ -864,7 +920,8 @@ class UpdateDialog(QDialog):
             )
 
     def _on_download_done(self, worker: _UpdateDownloadWorker, file_path_str: str) -> None:
-        if self._cancelled or worker is not self._dl_worker or not self.isVisible():
+        if (self._cancelled or worker is not self._dl_worker
+                or worker._cancel_event.is_set() or not self.isVisible()):
             return
         self._dl_worker = None
         installer_path = Path(file_path_str)
@@ -940,6 +997,7 @@ class SettingsDialog(QDialog):
         self._config = config
         self._fetch_worker: _FetchModelsWorker | None = None
         self._test_worker: _TestConnectionWorker | None = None
+        self._request_generation = 0
         self._updating_preset = False
 
         # 深拷贝各服务商独立配置，切换服务商时互不覆盖 API Key / 模型 / 思考强度
@@ -1060,6 +1118,7 @@ class SettingsDialog(QDialog):
             "按服务商独立保存 Key、模型与思考强度，切换互不覆盖；不支持思考参数的模型会自动兼容回退。",
             self,
         )
+        self.model_fetch_hint.setTextFormat(Qt.TextFormat.PlainText)
         self.model_fetch_hint.setStyleSheet("color: #64748b; font-size: 12px;")
         self.model_fetch_hint.setWordWrap(True)
         form.addRow("", self.model_fetch_hint)
@@ -1092,6 +1151,7 @@ class SettingsDialog(QDialog):
             f"当前版本：v{__version__}  ·  本地数据目录：{get_default_data_dir()}",
             self,
         )
+        data_hint.setTextFormat(Qt.TextFormat.PlainText)
         data_hint.setStyleSheet("color: #64748b; font-size: 12px;")
         data_hint.setWordWrap(True)
         form.addRow("", data_hint)
@@ -1176,9 +1236,28 @@ class SettingsDialog(QDialog):
         if not new_pid or new_pid == self._active_preset_id:
             return
         self._save_current_fields_to_profile()
+        self._invalidate_requests()
+        self.test_conn_btn.setEnabled(True)
+        self.test_conn_btn.setText("测试连接")
+        self.fetch_models_btn.setEnabled(True)
+        self.fetch_models_btn.setText("自动获取")
+        self.model_fetch_hint.clear()
         self._active_preset_id = new_pid
         self._load_profile_into_fields(new_pid)
         self._refresh_preset_combo_labels()
+
+    def _invalidate_requests(self) -> None:
+        self._request_generation += 1
+        self._fetch_worker = None
+        self._test_worker = None
+
+    def _is_current_request(self, worker: _ProviderWorker | None) -> bool:
+        return (
+            worker is not None
+            and self.sender() is worker
+            and worker.request_generation == self._request_generation
+            and worker.provider_id == self._active_preset_id
+        )
 
     def _test_connection(self) -> None:
         base_url = self.online_url_edit.text().strip()
@@ -1195,19 +1274,24 @@ class SettingsDialog(QDialog):
         self.model_fetch_hint.setStyleSheet("color: #2563eb; font-size: 12px;")
         self.model_fetch_hint.setText("正在验证 API Key、余额与模型连通性...")
         self._test_worker = _TestConnectionWorker(
-            base_url, api_key, model, timeout=min(self.timeout_spin.value(), 20)
+            base_url, api_key, self._active_preset_id, self._request_generation,
+            model, timeout=min(self.timeout_spin.value(), 20),
         )
         self._test_worker.finished_ok.connect(self._on_test_conn_ok)
         self._test_worker.failed.connect(self._on_test_conn_failed)
-        self._test_worker.start()
+        _start_worker(self._test_worker)
 
     def _on_test_conn_ok(self, msg: str) -> None:
+        if not self._is_current_request(self._test_worker):
+            return
         self.test_conn_btn.setEnabled(True)
         self.test_conn_btn.setText("测试连接")
         self.model_fetch_hint.setStyleSheet("color: #15803d; font-size: 12px;")
         self.model_fetch_hint.setText(msg)
 
     def _on_test_conn_failed(self, err: str) -> None:
+        if not self._is_current_request(self._test_worker):
+            return
         self.test_conn_btn.setEnabled(True)
         self.test_conn_btn.setText("测试连接")
         self.model_fetch_hint.setStyleSheet("color: #b91c1c; font-size: 12px;")
@@ -1226,12 +1310,16 @@ class SettingsDialog(QDialog):
         self.fetch_models_btn.setText("获取中...")
         self.model_fetch_hint.setStyleSheet("color: #2563eb; font-size: 12px;")
         self.model_fetch_hint.setText("正在向接口拉取可用模型列表...")
-        self._fetch_worker = _FetchModelsWorker(base_url, api_key)
+        self._fetch_worker = _FetchModelsWorker(
+            base_url, api_key, self._active_preset_id, self._request_generation
+        )
         self._fetch_worker.finished_ok.connect(self._on_models_fetched)
         self._fetch_worker.failed.connect(self._on_models_fetch_failed)
-        self._fetch_worker.start()
+        _start_worker(self._fetch_worker)
 
     def _on_models_fetched(self, models: list[str]) -> None:
+        if not self._is_current_request(self._fetch_worker):
+            return
         self.fetch_models_btn.setEnabled(True)
         self.fetch_models_btn.setText("自动获取")
         self.online_model_combo.clear()
@@ -1244,6 +1332,8 @@ class SettingsDialog(QDialog):
             )
 
     def _on_models_fetch_failed(self, err: str) -> None:
+        if not self._is_current_request(self._fetch_worker):
+            return
         self.fetch_models_btn.setEnabled(True)
         self.fetch_models_btn.setText("自动获取")
         inferred = infer_default_model(self.online_url_edit.text().strip())
@@ -1264,17 +1354,20 @@ class SettingsDialog(QDialog):
         except ValueError as exc:
             QMessageBox.warning(self, "快捷键格式无效", str(exc))
             return
+        base_url = self.online_url_edit.text().strip()
+        api_key = self.online_key_edit.text().strip()
+        if base_url or api_key:
+            try:
+                validate_online_base_url(base_url)
+            except OnlineOCRError as exc:
+                QMessageBox.warning(self, "在线接口地址无效", str(exc))
+                self.online_url_edit.setFocus()
+                return
         self.accept()
 
-    def reject(self) -> None:  # type: ignore[override]
-        _retain_thread_until_finished(self._fetch_worker)
-        _retain_thread_until_finished(self._test_worker)
-        super().reject()
-
-    def accept(self) -> None:  # type: ignore[override]
-        _retain_thread_until_finished(self._fetch_worker)
-        _retain_thread_until_finished(self._test_worker)
-        super().accept()
+    def done(self, result: int) -> None:
+        self._invalidate_requests()
+        super().done(result)
 
     def build_config(self) -> AppConfig:
         self._save_current_fields_to_profile()
@@ -1346,6 +1439,7 @@ class MainWindow(QMainWindow):
         self._last_png_bytes: bytes | None = None
         self._last_pixmap: QPixmap | None = None
         self._load_worker: _ModelLoadWorker | None = None
+        self._reload_pending = False
         self._ocr_worker: _RecognizeWorker | None = None
         self._update_worker: _UpdateCheckWorker | None = None
         self._update_check_silent = True
@@ -1363,6 +1457,11 @@ class MainWindow(QMainWindow):
         self.resize(1160, 740)
         self.setMinimumSize(920, 600)
 
+        self._capture_pending = False
+        self._capture_timer = QTimer(self)
+        self._capture_timer.setSingleShot(True)
+        self._capture_timer.setInterval(200)
+        self._capture_timer.timeout.connect(self._begin_capture)
         self._capture_ctrl = MultiScreenCaptureController()
         self._capture_ctrl.captured.connect(self._on_screenshot_captured)
         self._capture_ctrl.cancelled.connect(self._on_screenshot_cancelled)
@@ -1601,6 +1700,7 @@ class MainWindow(QMainWindow):
         ab_layout.setContentsMargins(12, 7, 10, 7)
         ab_layout.setSpacing(8)
         self.alert_label = QLabel("", self)
+        self.alert_label.setTextFormat(Qt.TextFormat.PlainText)
         self.alert_label.setWordWrap(True)
         self.alert_label.setStyleSheet("color: #92400e; font-size: 12.5px;")
         ab_layout.addWidget(self.alert_label, 1)
@@ -1643,6 +1743,7 @@ class MainWindow(QMainWindow):
         h_title.setStyleSheet("font-weight: 600; color: #0f172a; font-size: 13.5px;")
         h_head.addWidget(h_title)
         self.history_count_label = QLabel("0", self)
+        self.history_count_label.setTextFormat(Qt.TextFormat.PlainText)
         self.history_count_label.setStyleSheet(
             "background: #f1f5f9; color: #475569; border-radius: 9px; padding: 1px 7px; font-size: 11px;"
         )
@@ -1709,6 +1810,7 @@ class MainWindow(QMainWindow):
         img_head.addWidget(lbl_img)
         img_head.addStretch(1)
         self.meta_label = QLabel("", self)
+        self.meta_label.setTextFormat(Qt.TextFormat.PlainText)
         self.meta_label.setStyleSheet("color: #64748b; font-size: 12px;")
         img_head.addWidget(self.meta_label)
         img_layout.addLayout(img_head)
@@ -1808,11 +1910,14 @@ class MainWindow(QMainWindow):
         self.status_bar = QStatusBar(self)
         self.setStatusBar(self.status_bar)
         self.hw_badge = QLabel("本地离线 · CPU", self)
+        self.hw_badge.setTextFormat(Qt.TextFormat.PlainText)
         self.hw_badge.setStyleSheet("color: #475569; padding-right: 8px;")
         self.status_bar.addPermanentWidget(self.hw_badge)
         self.status_bar.showMessage("就绪")
 
         # 窗口内快捷键 Ctrl+V 粘贴识别
+        self.history_search.installEventFilter(self)
+        self.latex_edit.installEventFilter(self)
         paste_sc = QShortcut(QKeySequence.StandardKey.Paste, self)
         paste_sc.activated.connect(self._handle_ctrl_v)
 
@@ -1821,9 +1926,9 @@ class MainWindow(QMainWindow):
         self._tray.setToolTip(f"FormulaOCR v{__display_version__}（快捷键 {self._config.hotkey}）")
 
         menu = QMenu(self)
-        act_cap = QAction(f"截图识别 ({self._config.hotkey})", self)
-        act_cap.triggered.connect(self.start_screenshot)
-        menu.addAction(act_cap)
+        self._tray_capture_action = QAction(f"截图识别 ({self._config.hotkey})", self)
+        self._tray_capture_action.triggered.connect(self.start_screenshot)
+        menu.addAction(self._tray_capture_action)
 
         act_show = QAction("打开主界面", self)
         act_show.triggered.connect(self.show_and_raise)
@@ -1867,20 +1972,21 @@ class MainWindow(QMainWindow):
             return
         self._shutting_down = True
         self._force_quit = True
+        self._capture_pending = False
+        self._capture_timer.stop()
+        self._capture_ctrl._close_all()
         self._preview_timer.stop()
         self.preview_widget.cleanup()
         self._hotkey_mgr.cleanup()
         self._tray.hide()
+        for dlg in self.findChildren(UpdateDialog):
+            dlg._cancel_active_download()
+        cancel_and_wait_for_workers()
         if self._before_quit_hook is not None:
             try:
                 self._before_quit_hook()
             except Exception:
                 pass
-        # 收拢后台线程，避免销毁运行中 QThread 导致崩溃
-        for worker in (self._update_worker, self._ocr_worker, self._load_worker):
-            if worker is not None and worker.isRunning():
-                if not worker.wait(1500):
-                    _retain_thread_until_finished(worker)
         self.close()
         self._app.quit()
 
@@ -1897,31 +2003,50 @@ class MainWindow(QMainWindow):
         self._hotkey_mgr.cleanup()
         super().closeEvent(event)
 
-    def _apply_hotkey(self, shortcut: str) -> None:
+    def _apply_hotkey(self, shortcut: str) -> bool:
         ok, msg = self._hotkey_mgr.register(shortcut)
-        self.capture_btn.setText(f"截图识别 ({self._hotkey_mgr.current_shortcut or shortcut})")
-        self._tray.setToolTip(
-            f"FormulaOCR v{__display_version__}（快捷键 {self._hotkey_mgr.current_shortcut or shortcut}）"
-        )
+        self.status_bar.showMessage(msg, 4000 if ok else 6000)
         if ok:
-            self.status_bar.showMessage(msg, 4000)
-        else:
-            self.status_bar.showMessage(msg, 6000)
+            label = f"截图识别 ({shortcut})"
+            self.capture_btn.setText(label)
+            self._tray_capture_action.setText(label)
+            self._tray.setToolTip(f"FormulaOCR v{__display_version__}（快捷键 {shortcut}）")
+        return ok
 
-    def _preload_model(self) -> None:
-        if self._load_worker is not None and self._load_worker.isRunning():
+    def _preload_model(self, *, reload: bool = False) -> None:
+        if self._shutting_down:
+            return
+        if reload:
+            self.hw_badge.setText("正在重新加载本地模型")
+        if self._load_worker is not None:
+            self._reload_pending |= reload
             return
         self._load_worker = _ModelLoadWorker(self._engine)
-        self._load_worker.progress.connect(lambda m: self.status_bar.showMessage(m))
+        self._load_worker.progress.connect(self._on_model_progress)
         self._load_worker.finished_ok.connect(self._on_model_loaded)
         self._load_worker.failed.connect(self._on_model_load_failed)
-        self._load_worker.start()
+        self._load_worker.finished.connect(self._on_load_finished)
+        _start_worker(self._load_worker)
+
+    def _on_load_finished(self) -> None:
+        self._load_worker = None
+        if self._reload_pending:
+            self._reload_pending = False
+            self._preload_model()
+
+    def _on_model_progress(self, message: str) -> None:
+        if not self._shutting_down and not self._reload_pending:
+            self.status_bar.showMessage(message)
 
     def _on_model_loaded(self, device: str, fallback_reason: str) -> None:
+        if self._shutting_down or self._reload_pending or not self._engine.is_loaded:
+            return
         self.hw_badge.setText("模型已就绪 · 本地离线")
         self.status_bar.showMessage("本地公式模型加载完成", 4000)
 
     def _on_model_load_failed(self, err: str) -> None:
+        if self._shutting_down or self._reload_pending:
+            return
         self.hw_badge.setText("模型未加载")
         self.status_bar.showMessage(f"模型加载失败：{err}", 8000)
 
@@ -2009,13 +2134,19 @@ class MainWindow(QMainWindow):
         self.start_screenshot()
 
     def start_screenshot(self) -> None:
-        if self._capture_ctrl.is_active:
+        if self._shutting_down or self._capture_pending or self._capture_ctrl.is_active:
             return
         self._was_visible_before_capture = self.isVisible() and not self.isMinimized()
         if self._was_visible_before_capture:
             self.hide()
-            QTimer.singleShot(200, self._capture_ctrl.start)
+            self._capture_pending = True
+            self._capture_timer.start()
         else:
+            self._begin_capture()
+
+    def _begin_capture(self) -> None:
+        self._capture_pending = False
+        if not self._shutting_down:
             self._capture_ctrl.start()
 
     def _on_screenshot_captured(self, pixmap: QPixmap) -> None:
@@ -2026,6 +2157,14 @@ class MainWindow(QMainWindow):
         if self._was_visible_before_capture:
             self.show_and_raise()
         self.status_bar.showMessage("已取消截图", 2000)
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() == QEvent.Type.KeyPress and event.matches(QKeySequence.StandardKey.Paste):
+            mime = QApplication.clipboard().mimeData()
+            if mime is not None and mime.hasImage():
+                self.recognize_from_clipboard()
+                return True
+        return super().eventFilter(watched, event)
 
     def _handle_ctrl_v(self) -> None:
         # 焦点在文本输入框且剪贴板有图片时仍优先允许粘贴公式图，无图片时走正常文本粘贴
@@ -2147,7 +2286,7 @@ class MainWindow(QMainWindow):
             self._ocr_worker.progress.connect(lambda m: self.status_bar.showMessage(m))
             self._ocr_worker.finished_ok.connect(self._on_recognize_done)
             self._ocr_worker.failed.connect(self._on_recognize_failed)
-            self._ocr_worker.start()
+            _start_worker(self._ocr_worker)
         except Exception as exc:
             self._on_recognize_failed(job_id, str(exc))
 
@@ -2175,7 +2314,7 @@ class MainWindow(QMainWindow):
         self.retry_btn.setEnabled(True)
         if result.device.startswith("online:"):
             self.hw_badge.setText(f"在线高精度 · {result.device.split(':', 1)[1]}")
-        else:
+        elif self._engine.is_loaded and not self._reload_pending:
             self.hw_badge.setText("模型已就绪 · 本地离线")
 
         self.latex_edit.blockSignals(True)
@@ -2311,20 +2450,22 @@ class MainWindow(QMainWindow):
                 self.delete_selected_btn.setText(f"删除({sel_count})")
 
     def _delete_selected_history(self, *, confirm: bool = True) -> None:
-        records = self._get_selected_history_records()
-        if not records:
+        ids = tuple(r.id for r in self._get_selected_history_records())
+        self._delete_history_ids(ids, confirm=confirm)
+
+    def _delete_history_ids(self, del_ids: tuple[int, ...], *, confirm: bool) -> None:
+        if not del_ids:
             return
-        if confirm and len(records) >= 2:
+        if confirm and len(del_ids) >= 2:
             reply = QMessageBox.question(
                 self,
                 "批量删除历史记录",
-                f"确定要删除选中的 {len(records)} 条识别历史及缓存截图吗？",
+                f"确定要删除选中的 {len(del_ids)} 条识别历史及缓存截图吗？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
-        del_ids = [r.id for r in records]
-        self._store.delete_records(del_ids)
+        self._store.delete_records(list(del_ids))
         if self._current_record_id in del_ids:
             self._current_record_id = None
             self.save_edit_btn.setEnabled(False)
@@ -2355,7 +2496,7 @@ class MainWindow(QMainWindow):
         self.meta_label.setText(f"{rec.device.upper()} · {rec.elapsed_ms} ms · {rec.created_at}")
 
         img_path = Path(rec.image_path)
-        if img_path.exists():
+        if rec.image_path and img_path.is_file():
             pm = QPixmap(str(img_path))
             self.image_view.set_source_pixmap(pm)
             try:
@@ -2386,7 +2527,8 @@ class MainWindow(QMainWindow):
         if not records:
             return
 
-        multi = len(records) > 1
+        ids = tuple(r.id for r in records)
+        multi = len(ids) > 1
         suffix = f"（{len(records)} 条）" if multi else ""
         prefix = "批量复制" if multi else "复制"
 
@@ -2411,7 +2553,7 @@ class MainWindow(QMainWindow):
         elif chosen == act_select_all:
             self.history_list.selectAll()
         elif chosen == act_del:
-            self._delete_selected_history(confirm=multi)
+            self._delete_history_ids(ids, confirm=multi)
 
     def _clear_history(self) -> None:
         reply = QMessageBox.question(
@@ -2429,11 +2571,22 @@ class MainWindow(QMainWindow):
 
     def open_settings(self, focus_api_key: bool = False) -> None:
         dlg = SettingsDialog(self._config, self, focus_api_key=focus_api_key)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted or self._shutting_down:
+                return
+            new_cfg = dlg.build_config()
+        finally:
+            dlg.deleteLater()
 
-        new_cfg = dlg.build_config()
-        hotkey_changed = new_cfg.hotkey != self._config.hotkey
+        if new_cfg.online_base_url.strip() or new_cfg.online_api_key.strip():
+            try:
+                validate_online_base_url(new_cfg.online_base_url)
+            except OnlineOCRError as exc:
+                QMessageBox.warning(self, "在线接口地址无效", str(exc))
+                return
+        if new_cfg.hotkey != self._config.hotkey and not self._apply_hotkey(new_cfg.hotkey):
+            QMessageBox.warning(self, "快捷键注册失败", "新快捷键无法注册，已保留原快捷键配置。")
+            new_cfg.hotkey = self._config.hotkey
         self._config = new_cfg
         self._config.save()
 
@@ -2451,16 +2604,13 @@ class MainWindow(QMainWindow):
         self.strip_bold_check.setChecked(new_cfg.strip_bold)
         self.strip_bold_check.blockSignals(False)
 
-        if hotkey_changed:
-            self._apply_hotkey(new_cfg.hotkey)
-
         need_reload = self._engine.configure(
             device_mode="cpu",
             hf_endpoint=new_cfg.hf_endpoint,
             model_dir=new_cfg.model_dir,
         )
         if need_reload:
-            self._preload_model()
+            self._preload_model(reload=True)
         else:
             self.status_bar.showMessage("设置已保存", 3000)
 
@@ -2480,7 +2630,7 @@ class MainWindow(QMainWindow):
         self._update_worker = _UpdateCheckWorker(github_mirror=self._config.github_mirror)
         self._update_worker.finished_ok.connect(self._on_update_checked)
         self._update_worker.failed.connect(self._on_update_check_failed)
-        self._update_worker.start()
+        _start_worker(self._update_worker)
 
     def _on_update_checked(self, result: UpdateCheckResult) -> None:
         if self._shutting_down:
@@ -2507,14 +2657,18 @@ class MainWindow(QMainWindow):
             return
 
         self.status_bar.showMessage(f"发现新版本 v{info.version}", 6000)
+        self._show_update_dialog(info)
+
+    def _show_update_dialog(self, info: UpdateInfo) -> None:
+        dlg = UpdateDialog(info, github_mirror=self._config.github_mirror, parent=self)
         self._update_dialog_open = True
         try:
-            dlg = UpdateDialog(info, github_mirror=self._config.github_mirror, parent=self)
             dlg.skip_requested.connect(self._on_skip_update_version)
             dlg.install_ready.connect(self.quit_application)
             dlg.exec()
         finally:
             self._update_dialog_open = False
+            dlg.deleteLater()
 
     def _on_skip_update_version(self, version: str) -> None:
         self._config.skipped_version = version
@@ -2522,6 +2676,8 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage(f"已跳过版本 v{version} 提醒（仍可随时手动检查更新）", 4000)
 
     def _on_update_check_failed(self, err: str) -> None:
+        if self._shutting_down:
+            return
         self.update_btn.setEnabled(True)
         self.update_btn.setText("更新")
         if self._update_check_silent:

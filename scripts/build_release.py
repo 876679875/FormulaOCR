@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -110,6 +111,45 @@ def run_cmd(cmd: list[str], cwd: Path = PROJECT_ROOT) -> None:
         raise RuntimeError(f"命令执行失败（exit={proc.returncode}）：{' '.join(cmd)}")
 
 
+def read_exe_file_version(exe: Path) -> tuple[int, int, int, int]:
+    """从 PE 的 VS_FIXEDFILEINFO 读取四段数字版本。"""
+    from ctypes import wintypes as wt
+
+    api = ctypes.WinDLL("version", use_last_error=True)
+    api.GetFileVersionInfoSizeW.argtypes = [wt.LPCWSTR, ctypes.POINTER(wt.DWORD)]
+    api.GetFileVersionInfoSizeW.restype = wt.DWORD
+    api.GetFileVersionInfoW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID]
+    api.GetFileVersionInfoW.restype = wt.BOOL
+    api.VerQueryValueW.argtypes = [wt.LPCVOID, wt.LPCWSTR, ctypes.POINTER(wt.LPVOID), ctypes.POINTER(wt.UINT)]
+    api.VerQueryValueW.restype = wt.BOOL
+    size = api.GetFileVersionInfoSizeW(str(exe), None)
+    if not size:
+        raise ctypes.WinError(ctypes.get_last_error())
+    buf = ctypes.create_string_buffer(size)
+    if not api.GetFileVersionInfoW(str(exe), 0, size, buf):
+        raise ctypes.WinError(ctypes.get_last_error())
+    ptr, length = wt.LPVOID(), wt.UINT()
+    if not api.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(length)) or length.value < 16:
+        raise RuntimeError(f"无法读取 EXE FileVersion：{exe}")
+    signature, _, ms, ls = ctypes.cast(ptr, ctypes.POINTER(wt.DWORD))[:4]
+    if signature != 0xFEEF04BD:
+        raise RuntimeError(f"EXE 版本资源无效：{exe}")
+    return ms >> 16, ms & 0xFFFF, ls >> 16, ls & 0xFFFF
+
+
+def verify_reused_dist(dist_app_dir: Path, target_version: str) -> None:
+    actual = read_exe_file_version(dist_app_dir / "FormulaOCR.exe")
+    if actual != (*map(int, target_version.split(".")), 0):
+        raise RuntimeError(f"复用 EXE FileVersion {'.'.join(map(str, actual))} 与目标版本 {target_version} 不一致")
+    marker = dist_app_dir / "_internal" / "runtime_revision.txt"
+    if marker.exists() and marker.read_text(encoding="ascii").strip() != str(RUNTIME_REVISION):
+        raise RuntimeError("复用产物的运行库版本不一致，请重新构建")
+    for resource in ("assets/mathjax/tex-svg-lite.js", "PySide6/Qt6Svg.dll"):
+        path = dist_app_dir / "_internal" / resource
+        if not path.is_file() or not path.stat().st_size:
+            raise FileNotFoundError(f"运行库缺少关键资源：{path}")
+
+
 def stage_clean_dist(dist_app_dir: Path, staging_dir: Path) -> None:
     """使用白名单方式复制干净的程序文件，绝不删除 dist 中可能属于开发者的 data 目录。"""
     if (dist_app_dir / "data").exists():
@@ -124,6 +164,7 @@ def stage_clean_dist(dist_app_dir: Path, staging_dir: Path) -> None:
     staging_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(exe_src, staging_dir / "FormulaOCR.exe")
     shutil.copytree(internal_src, staging_dir / "_internal")
+    (staging_dir / "_internal" / "runtime_revision.txt").write_text(str(RUNTIME_REVISION), encoding="ascii")
 
 
 def extract_changelog_notes(version: str, readme_path: Path | None = None) -> str:
@@ -201,6 +242,9 @@ def main() -> int:
         return 0
 
     verify_version_consistency(version)
+    dist_app_dir = PROJECT_ROOT / "dist" / "FormulaOCR"
+    if args.skip_pyinstaller:
+        verify_reused_dist(dist_app_dir, version)
 
     notes = args.notes
     if args.notes_file:
@@ -215,7 +259,6 @@ def main() -> int:
         )
 
     model_dir = PROJECT_ROOT / "models" / DEFAULT_LOCAL_MODEL_SUBDIR
-    dist_app_dir = PROJECT_ROOT / "dist" / "FormulaOCR"
     output_dir = PROJECT_ROOT / "release_out"
 
     ensure_model_dir(model_dir, allow_download=args.download_model)
@@ -244,6 +287,7 @@ def main() -> int:
 
         common_defs = [
             f"/DMyAppVersion={version}",
+            f"/DMyRuntimeRevision={RUNTIME_REVISION}",
             f"/DSourceDistDir={staging_dir}",
             f"/DOutputDir={output_dir}",
         ]

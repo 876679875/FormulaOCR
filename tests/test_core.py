@@ -9,6 +9,7 @@ import numpy as np
 from PIL import Image
 import pytest
 
+from formula_ocr import RUNTIME_REVISION
 from formula_ocr.hotkey import MOD_ALT, MOD_CONTROL, MOD_SHIFT, parse_hotkey
 from formula_ocr.ocr_engine import (
     FormulaOCREngine,
@@ -403,12 +404,16 @@ def test_updater_github_release_fallback_and_download(monkeypatch, tmp_path: Pat
     # 校验 PowerShell 安装脚本生成
     script = build_updater_powershell_script(
         installer_path=out,
+        expected_sha256=expected_sha,
         install_dir=Path(r"C:\Users\Test User\FormulaOCR"),
         exe_path=Path(r"C:\Users\Test User\FormulaOCR\FormulaOCR.exe"),
         pid=12345,
         log_path=tmp_path / "updater.log",
         inno_log_path=tmp_path / "inno.log",
     )
+    assert script.index("if (-not $exited)") < script.index("Get-FileHash -Algorithm SHA256") < script.index("Start-Process")
+    assert f"$actualHash -ne '{expected_sha}'" in script
+    assert "exit 3" in script
     assert "/SILENT" in script
     assert "/RESTARTEXITCODE=3010" in script
     assert "/DIR=" in script
@@ -416,7 +421,7 @@ def test_updater_github_release_fallback_and_download(monkeypatch, tmp_path: Pat
     assert "if (-not $exited)" in script
     assert "if ($code -eq 0)" in script
 
-    # 模拟 check_for_updates 优先命中 jsDelivr manifest
+    # 跨版本拼接：1.2.5 的清单不得引用 1.3.0 的资产。
     class FakeJsonResp:
         status_code = 200
 
@@ -435,10 +440,9 @@ def test_updater_github_release_fallback_and_download(monkeypatch, tmp_path: Pat
             }
 
     monkeypatch.setattr("requests.get", lambda *a, **kw: FakeJsonResp())
-    chk = check_for_updates(current_version="1.2.0", current_runtime_revision=1)
-    assert chk.has_update is True
-    assert chk.latest is not None
-    assert chk.latest.source in ("github-raw", "jsdelivr")
+    assert parse_manifest(FakeJsonResp().json(), current_runtime_revision=1) is None
+    with pytest.raises(RuntimeError, match="检查更新失败"):
+        check_for_updates(current_version="1.2.0", current_runtime_revision=1)
 
     # 回归：当 github-raw 失败且 jsDelivr 返回过期旧缓存时，应继续复核 GitHub Releases API 发现新版
     def stale_cdn_then_api(url: str, **kwargs):
@@ -821,7 +825,8 @@ def test_multi_provider_profiles_anthropic_and_reasoning_effort(monkeypatch, tmp
                 ]
             }
 
-    def fake_anthropic_post(url, headers=None, json=None, timeout=None):
+    def fake_anthropic_post(url, headers=None, json=None, timeout=None, allow_redirects=True):
+        assert allow_redirects is False
         captured.append({"url": url, "headers": headers, "json": json})
         return AnthropicOkResp()
 
@@ -854,7 +859,8 @@ def test_multi_provider_profiles_anthropic_and_reasoning_effort(monkeypatch, tmp
         def json(self):
             return {"choices": [{"message": {"content": "a^2 + b^2 = c^2"}}]}
 
-    def fake_fallback_post(url, headers=None, json=None, timeout=None):
+    def fake_fallback_post(url, headers=None, json=None, timeout=None, allow_redirects=True):
+        assert allow_redirects is False
         idx = len(calls)
         calls.append(dict(json or {}))
         return RejectThinkingThenOk(idx)
@@ -909,6 +915,9 @@ def test_online_presets_and_error_classification(monkeypatch) -> None:
         status_code = 200
         text = '{"choices":[{"message":{"content":"1"}}]}'
         reason = "OK"
+
+        def json(self):
+            return {"choices": [{"message": {"content": "1"}}]}
 
     monkeypatch.setattr("requests.post", lambda *a, **kw: OkResp())
     ok_msg = test_online_connection("https://api.deepseek.com", "sk-test", "deepseek-flash")
@@ -1186,6 +1195,7 @@ def test_updater_check_concurrent_race_ignores_slow_raw(monkeypatch) -> None:
     import time as _time
     import formula_ocr.updater as upd
 
+    monkeypatch.setattr(upd, "_OFFICIAL_GRACE_SEC", 0.1)
     release_evt = threading.Event()
     fake_sha = "c" * 64
     fake_manifest = {
@@ -1223,4 +1233,794 @@ def test_updater_check_concurrent_race_ignores_slow_raw(monkeypatch) -> None:
 
     assert res.has_update is True
     assert res.latest is not None and res.latest.version == "1.6.6"
-    assert dt < 1.0
+    assert 0.09 <= dt < 1.0
+
+
+def _manifest(version="1.6.7"):
+    tag = f"v{version}"
+    data = {"version": version, "tag": tag, "runtime_revision": RUNTIME_REVISION}
+    for kind, suffix in (("installer", "Setup"), ("patch", "Update")):
+        name = f"FormulaOCR-{tag}-{suffix}.exe"
+        data[kind] = {
+            "name": name,
+            "url": f"https://github.com/876679875/FormulaOCR/releases/download/{tag}/{name}",
+            "sha256": "a" * 64,
+        }
+    return data
+
+
+def test_manifest_asset_binding_and_release_marker():
+    data = _manifest()
+    assert parse_manifest(data).selected_asset.kind == "patch"
+    assert parse_manifest(dict(data, tag="V1.6.7")) is None
+    assert parse_manifest({k: v for k, v in data.items() if k != "tag"}) is None
+    for kind, other in (("installer", "patch"), ("patch", "installer")):
+        for change in ({"name": data[other]["name"]}, {"url": data[other]["url"]},
+                       {"url": data[kind]["url"] + "?mirror"}, {"kind": other},
+                       {"url": _manifest("1.6.8")[kind]["url"]}):
+            assert parse_manifest({**data, kind: {**data[kind], **change}}) is None
+
+    assets = [{"name": data[k]["name"], "browser_download_url": data[k]["url"]}
+              for k in ("installer", "patch")]
+    sums = {a["name"]: "b" * 64 for a in assets}
+    marker = "<!-- runtime_revision: 6 -->"
+    for body, rev in [(marker, 6), ("runtime_revision: 6", 0), ("<!-- runtime_revision=6 -->", 0),
+                      ("<!-- runtime_revision: 6x -->", 0), ("", 0),
+                      (marker + "\n<!-- runtime_revision: 7 -->", 0)]:
+        info = parse_github_release({"tag_name": data["tag"], "body": body, "assets": assets},
+                                    sha256_map=sums, current_runtime_revision=6)
+        assert info.runtime_revision == rev
+        assert info.selected_asset.kind == ("patch" if rev else "installer")
+
+
+def test_official_source_grace_and_daemon_probes(monkeypatch):
+    import threading
+    import formula_ocr.updater as upd
+
+    api_started = threading.Event()
+    threads = []
+
+    def fetch(url, **kwargs):
+        threads.append(threading.current_thread())
+        if "jsdelivr" in url:
+            return _manifest()
+        if "api.github" in url:
+            api_started.set()
+            raise TimeoutError
+        assert api_started.wait(1)
+        return _manifest("1.6.8")
+
+    monkeypatch.setattr(upd, "_fetch_json", fetch)
+    result = check_for_updates(current_version="1.6.6")
+    assert result.latest.source == "github-raw" and result.latest.version == "1.6.8"
+
+    def offline(url, **kwargs):
+        if "jsdelivr" in url:
+            return _manifest("1.6.6")
+        raise TimeoutError
+
+    monkeypatch.setattr(upd, "_fetch_json", offline)
+    with pytest.raises(RuntimeError, match="无法确认官方最新版本"):
+        check_for_updates(current_version="1.6.6")
+
+    def probe(url, **kwargs):
+        threads.append(threading.current_thread())
+        return True, url, 100, 10
+
+    monkeypatch.setattr(upd, "_probe_range_support", probe)
+    assert len(upd._rank_candidates_by_speed(["a", "b"])) == 2
+    assert len(threads) == 5 and all(t.daemon for t in threads)
+
+    # 退出时取消后台更新检查应立即中断，不阻塞等待超时。
+    slow_evt = threading.Event()
+    cancel_evt = threading.Event()
+
+    def hang_fetch(url, **kwargs):
+        slow_evt.wait(timeout=3.0)
+        raise TimeoutError("hang")
+
+    monkeypatch.setattr(upd, "_fetch_json", hang_fetch)
+    threading.Timer(0.1, cancel_evt.set).start()
+    import time as _time
+    t0 = _time.monotonic()
+    try:
+        with pytest.raises(RuntimeError, match="已取消检查更新"):
+            check_for_updates(current_version="1.6.6", timeout=6.0, cancel_event=cancel_evt)
+    finally:
+        slow_evt.set()
+    assert _time.monotonic() - t0 < 1.5
+
+
+class _Stream:
+    def __init__(self, status, *chunks, **headers):
+        self.status_code = status
+        self.headers = headers
+        self.chunks = chunks
+
+    def iter_content(self, chunk_size):
+        yield from self.chunks
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+
+@pytest.mark.parametrize("status", [200, 403, 416])
+def test_range_incompatible_retries_same_url(monkeypatch, tmp_path, status):
+    import formula_ocr.updater as upd
+
+    payload = b"MZabcdef"
+    url = _manifest()["patch"]["url"]
+    asset = UpdateAsset("FormulaOCR-v1.6.7-Update.exe", url, compute_sha256_bytes(payload), len(payload), "patch")
+    monkeypatch.setattr(upd, "_PARALLEL_MIN_BYTES", 1)
+    monkeypatch.setattr(upd, "build_candidate_urls", lambda *a, **kw: [url])
+    monkeypatch.setattr(upd, "_probe_range_support", lambda u: (True, u, len(payload), 10))
+    calls = []
+
+    def get(u, **kw):
+        calls.append((u, kw["headers"].get("Range")))
+        return _Stream(status) if calls[-1][1] else _Stream(200, payload)
+
+    monkeypatch.setattr(upd.requests.Session, "get", lambda self, u, **kw: get(u, **kw))
+    monkeypatch.setattr(upd.requests, "get", get)
+    assert download_update_asset(asset, version="1.6.7", dest_dir=tmp_path).read_bytes() == payload
+    assert calls == [(url, "bytes=0-7"), (url, None)]
+
+
+def test_download_bounds_before_write(monkeypatch, tmp_path):
+    import formula_ocr.updater as upd
+
+    path = tmp_path / "file.part"
+    url = "https://example.org/test"
+    assert upd._UNKNOWN_SIZE_LIMIT == 512 * 1024 * 1024
+    monkeypatch.setattr(upd, "_UNKNOWN_SIZE_LIMIT", 6)
+    for expected, limit in ((4, 4), (0, 6)):
+        monkeypatch.setattr(upd.requests, "get", lambda *a, **k: _Stream(200, b"MZ", b"12345"))
+        with pytest.raises(RuntimeError, match="大小上限"):
+            upd._download_single_stream(url, expected_size=expected, part_path=path,
+                                        source_label="", has_more_candidates=False, progress_cb=None, cancel_event=None)
+        assert path.read_bytes() == b"MZ" and path.stat().st_size <= limit
+
+    for cr, err in [("bytes 1-4/4", "Content-Range"), ("bytes 0-2/4", "Content-Range"),
+                    ("bytes 0-3/9", "Content-Range"), ("", "Content-Range"), ("bytes 0-3/4", "超出")]:
+        resp = _Stream(206, b"MZ123", **{"Content-Range": cr})
+        monkeypatch.setattr(upd.requests.Session, "get", lambda *a, **k: resp)
+        with pytest.raises(RuntimeError, match=err):
+            upd._download_parallel_chunks([(url, "")], total=4, part_path=path,
+                                          has_unprobed_fallbacks=False, progress_cb=None, cancel_event=None)
+        assert path.read_bytes() == bytes(4)
+
+
+def test_mixed_hash_failure_retries_healthy_source(monkeypatch, tmp_path):
+    import formula_ocr.updater as upd
+
+    good, bad = b"MZok", b"MZxx"
+    url = _manifest()["patch"]["url"]
+    mirror = "https://example.org/file"
+    asset = UpdateAsset("FormulaOCR-v1.6.7-Update.exe", url, compute_sha256_bytes(good), len(good), "patch")
+    monkeypatch.setattr(upd, "_PARALLEL_MIN_BYTES", 1)
+    monkeypatch.setattr(upd, "_rank_candidates_by_speed", lambda *a, **kw: [
+        (u, (True, u, 4, 100), "ok") for u in (mirror, url)
+    ])
+    attempts = []
+
+    def parallel(sources, *, part_path, tried_urls_out, **kw):
+        urls = [u for u, _ in sources]
+        attempts.append(urls)
+        tried_urls_out.update(urls)
+        content = good if urls == [url] else bad
+        part_path.write_bytes(content)
+        return len(content), compute_sha256_bytes(content)
+
+    monkeypatch.setattr(upd, "_download_parallel_chunks", parallel)
+    monkeypatch.setattr(upd.requests, "get", lambda *a, **kw: _Stream(200, bad))
+    assert download_update_asset(asset, version="1.6.7", dest_dir=tmp_path).read_bytes() == good
+    assert attempts == [[mirror, url], [url]]
+    assert not list(tmp_path.rglob("*.part"))
+
+
+def test_online_url_and_redirects(monkeypatch):
+    import formula_ocr.online_ocr as online
+
+    for url in ("https://example.org/v1", "http://localhost:8080", "http://127.0.0.1/v1", "http://[::1]:4000"):
+        assert online.validate_online_base_url(url + "/") == url
+    for url in ("http://example.org", "http://localhost.evil", "http://localhost@evil", "http://127.0.0.2",
+                "http://[::1]evil", "https://", "ftp://localhost", "https://host:bad", "http://localhost\\@evil"):
+        with pytest.raises(online.OnlineOCRError):
+            online.validate_online_base_url(url)
+
+    calls = []
+
+    def redirect(url, **kwargs):
+        calls.append((url, kwargs["allow_redirects"]))
+        return _Stream(307)
+
+    monkeypatch.setattr(online.requests, "get", redirect)
+    monkeypatch.setattr(online.requests, "post", redirect)
+    for url, error in (("http://example.org", "HTTPS"), ("https://example.org/v1", "重定向")):
+        with pytest.raises(online.OnlineOCRError, match=error):
+            online.fetch_available_models(url, "key")
+        with pytest.raises(online.OnlineOCRError, match=error):
+            online.test_online_connection(url, "key", "model")
+        with pytest.raises(online.OnlineOCRError, match=error):
+            OnlineFormulaOCR(url, "key", "model").recognize(Image.new("RGB", (32, 32)))
+    assert len(calls) == 3 and all(not follow and u.startswith("https://") for u, follow in calls)
+
+
+@pytest.mark.parametrize("anthropic", [False, True])
+def test_online_truncation_and_connection_body(monkeypatch, anthropic):
+    import formula_ocr.online_ocr as online
+
+    url = "https://api.anthropic.com/v1" if anthropic else "https://example.org/v1"
+    data = ({"content": [{"type": "text", "text": "x+"}], "stop_reason": "max_tokens"} if anthropic
+            else {"choices": [{"message": {"content": "x+"}, "finish_reason": "length"}]})
+    response = MagicMock(status_code=200, text="")
+    response.json.return_value = data
+    monkeypatch.setattr(online.requests, "post", lambda *a, **kw: response)
+    with pytest.raises(online.OnlineOCRError, match="截断"):
+        OnlineFormulaOCR(url, "key", "m").recognize(Image.new("RGB", (48, 32)))
+    field = "content" if anthropic else "choices"
+    assert "连接成功" in online.test_online_connection(url, "key", "m")
+    for invalid in ([], {}, {field: []}, {field: "bad"}, {field: [None]}, {field: [{"wrong": 1}]},
+                    {**data, "error": {"code": 401}}):
+        response.json.return_value = invalid
+        with pytest.raises(online.OnlineOCRError):
+            online.test_online_connection(url, "key", "m")
+    response.json.side_effect = ValueError("HTML")
+    with pytest.raises(online.OnlineOCRError, match="JSON"):
+        online.test_online_connection(url, "key", "m")
+
+
+def test_bold_scripts_and_nested_alignment():
+    assert strip_bold_latex(r"\mathbf{A^T}^2+\mathbf{x_i}_k") == r"{A^T}^2+{x_i}_k"
+    assert strip_bold_latex(r"\bm{ab} ^2+\boldsymbol{\alpha}_j") == r"{ab} ^2+\alpha_j"
+    for matrix in (r"\begin{bmatrix}a&b\end{bmatrix}", r"\begin{bmatrix}a&b\\c&d\end{bmatrix}"):
+        assert post_process_latex(r"\begin{aligned}A &=" + matrix + r"\end{aligned}") == "A=" + matrix
+    assert post_process_latex(r"\begin{aligned}a&=x\&y\end{aligned}") == r"a=x\&y"
+    assert r"\begin{aligned}" in post_process_latex(r"\begin{aligned}a&=b\\c&=d\end{aligned}")
+
+
+def test_local_eos_empty_and_stale_model(monkeypatch):
+    from formula_ocr.ocr_engine import _OnnxMfrRunner, StaleModelLoadError
+
+    runner = object.__new__(_OnnxMfrRunner)
+    runner._prepare_pixel_values = MagicMock(return_value=None)
+    runner._encoder = MagicMock()
+    runner._decoder = MagicMock()
+    runner._tokenizer = MagicMock()
+    runner._enc_input_name, runner._dec_ids_name, runner._dec_enc_name = "input", "ids", "enc"
+    runner._decoder_start_token_id, runner._eos_token_id, runner._max_new_tokens = 0, 2, 2
+    runner._decoder.run.return_value = [np.array([[[0, 1, 0]]])]
+    img = Image.new("RGB", (32, 32))
+    with pytest.raises(RuntimeError, match="截断"):
+        runner.recognize(img)
+    runner._tokenizer.decode.assert_not_called()
+    runner._decoder.run.side_effect = [[np.array([[[0, 1, 0]]])], [np.array([[[0, 0, 1]]])]]
+    runner._tokenizer.decode.return_value = "x"
+    assert runner.recognize(img) == "x"
+
+    engine = FormulaOCREngine(device_mode="cpu")
+
+    def load_old(*a, **kw):
+        engine.configure(model_dir="new")
+        return MagicMock()
+
+    monkeypatch.setattr(engine, "_build_backend_model", load_old)
+    with pytest.raises(StaleModelLoadError):
+        engine.load()
+    assert not engine.is_loaded
+    assert engine.configure(hf_endpoint="https://example.org")
+    engine._model = MagicMock()
+    engine._model.recognize.return_value = r"\hat{}"
+    with pytest.raises(RuntimeError, match="为空"):
+        engine.recognize(img)
+
+
+def test_model_write_probe_preserves_existing_file(tmp_path, monkeypatch):
+    from formula_ocr.ocr_engine import REQUIRED_MODEL_FILES
+
+    probe = tmp_path / ".write_probe"
+    probe.write_bytes(b"keep")
+
+    def download(**kw):
+        for name in REQUIRED_MODEL_FILES:
+            (Path(kw["local_dir"]) / name).write_bytes(b"model")
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", download)
+    engine = FormulaOCREngine(model_dir=str(tmp_path))
+    assert Path(engine._ensure_model_files()) == tmp_path
+    assert probe.read_bytes() == b"keep"
+    assert not list(tmp_path.glob(".write_probe_*"))
+
+
+def test_history_image_boundary_and_migration(tmp_path):
+    store = HistoryStore(tmp_path / "new")
+    rec = store.add_record("x", b"new", "cpu", 1)
+    local = Path(rec.image_path)
+    old = tmp_path / local.name
+    old.write_bytes(b"old")
+    outside = store.data_dir / "private.png"
+    outside.write_bytes(b"private")
+    assert store.resolve_image_path("../private.png") is None
+    assert store.resolve_image_path(str(outside)) is None
+    with store._connect() as conn:
+        conn.execute("UPDATE history SET image_path=?", (str(outside),))
+    assert store.list_records()[0].image_path == ""
+    with store._connect() as conn:
+        conn.execute("UPDATE history SET image_path=?", (str(old),))
+    assert store.resolve_image_path(str(old)) == local
+    store.clear()
+    assert not local.exists() and old.read_bytes() == b"old" and outside.read_bytes() == b"private"
+
+
+def test_legacy_key_migration_single_copy(tmp_path):
+    import json
+
+    config = tmp_path / "config.json"
+    config.write_text('{"online_api_key":"legacy-key","online_base_url":"https://api.openai.com/v1"}')
+    cfg = AppConfig.load(tmp_path)
+    assert cfg.online_provider == "openai"
+    cfg.save(tmp_path)
+    raw = config.read_text(encoding="utf-8")
+    assert raw.count("legacy-key") == 1 and json.loads(raw)["online_api_key"] == ""
+    assert cfg.online_api_key == AppConfig.load(tmp_path).online_api_key == "legacy-key"
+    cfg.online_api_key = ""
+    cfg.save(tmp_path)
+    assert AppConfig.load(tmp_path).online_api_key == ""
+
+
+@pytest.fixture
+def qt_app(monkeypatch):
+    from PySide6.QtWidgets import QApplication
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.mark.parametrize("definition", [r"\def\ocrIsolation{Z}", r"\newcommand{\ocrIsolation}{Z}"])
+def test_mathjax_macro_isolation(qt_app, definition):
+    from formula_ocr.preview import _MathJaxSvgEngine
+
+    engine = _MathJaxSvgEngine()
+    same_formula = engine.render(definition + r"\ocrIsolation")
+    assert same_formula.ok and same_formula.svg == engine.render("Z").svg
+    # 未定义命令在 lite 包中以红色文本呈现。使用独立引擎作为未定义时的对照，避免缓存命中。
+    following = engine.render(r"\ocrIsolation+1")
+    fresh = _MathJaxSvgEngine().render(r"\ocrIsolation+1")
+    assert following.ok and following.svg == fresh.svg != engine.render("Z+1").svg
+
+
+@pytest.fixture
+def window(qt_app, tmp_path, monkeypatch):
+    import formula_ocr.ui_main as ui
+
+    monkeypatch.setattr(ui.GlobalHotkeyManager, "register", lambda self, key: (True, "ok"))
+    monkeypatch.setattr(ui.AppConfig, "save", lambda cfg: None)
+    win = ui.MainWindow(qt_app, config=AppConfig(auto_check_update=False, minimize_to_tray=False),
+                        store=HistoryStore(tmp_path), auto_preload=False)
+    try:
+        yield win
+    finally:
+        if not win.is_shutting_down:
+            win._app = MagicMock()
+            win.quit_application()
+        win.deleteLater()
+        qt_app.processEvents()
+
+
+def test_screenshot_half_open_and_close_once(qt_app):
+    from PySide6.QtCore import QPoint, QRect, Qt
+    from PySide6.QtGui import QCloseEvent, QPixmap
+    from formula_ocr.screenshot import _ScreenOverlay, MultiScreenCaptureController
+
+    snap = QPixmap(200, 200)
+    snap.setDevicePixelRatio(1.5)
+    overlay = _ScreenOverlay(qt_app.primaryScreen(), snap)
+    captured = []
+    overlay.captured.connect(lambda pm: captured.append(pm.size()))
+    a, b = QPoint(3, 5), QPoint(18, 23)
+    for start, end in [(a, b), (b, a)]:
+        overlay._origin, overlay._current = start, end
+        assert overlay._selection_rect() == QRect(3, 5, 15, 18)
+        overlay._dragging = True
+        release = MagicMock()
+        release.button.return_value = Qt.MouseButton.LeftButton
+        release.position.return_value.toPoint.return_value = end
+        overlay.mouseReleaseEvent(release)
+    assert captured == [QRect(0, 0, 23, 26).size()] * 2
+
+    controller = MultiScreenCaptureController()
+    controller._active = True
+    controller._overlays.append(overlay)
+    overlay.cancelled.connect(controller._on_cancelled)
+    events = []
+    controller.cancelled.connect(lambda: events.append("cancel"))
+    controller.captured.connect(lambda pm: events.append("capture"))
+    overlay.cancelled.connect(lambda: events.append("close"))
+    overlay.closeEvent(QCloseEvent())
+    overlay.closeEvent(QCloseEvent())
+    controller._on_cancelled()
+    controller._on_captured(snap)
+    assert not controller.is_active and events == ["cancel", "close"]
+
+
+def test_delayed_capture_and_clipboard_priority(window, qt_app, monkeypatch):
+    import formula_ocr.ui_main as ui
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QPixmap
+    from PySide6.QtTest import QTest
+
+    window.show()
+    qt_app.processEvents()
+    start = MagicMock()
+    monkeypatch.setattr(window._capture_ctrl, "start", start)
+    window.start_screenshot()
+    window.start_screenshot()
+    assert window._capture_pending and window._capture_timer.isActive()
+    start.assert_not_called()
+    window._capture_timer.stop()
+    window._capture_timer.timeout.emit()
+    start.assert_called_once()
+    assert not window._capture_pending
+    window.show()
+    recognize = MagicMock()
+    monkeypatch.setattr(window, "recognize_from_clipboard", recognize)
+    clipboard = ui.QApplication.clipboard()
+    for widget, read in ((window.history_search, window.history_search.text),
+                         (window.latex_edit, window.latex_edit.toPlainText)):
+        widget.setFocus()
+        clipboard.setPixmap(QPixmap(10, 10))
+        QTest.keyClick(widget, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+        recognize.assert_called_once()
+        clipboard.setText("native")
+        QTest.keyClick(widget, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+        assert read() == "native"
+        recognize.assert_called_once()
+        recognize.reset_mock()
+    clipboard.clear()
+
+
+def test_history_menu_deletes_original_ids(window, monkeypatch):
+    from PySide6.QtCore import QPoint
+
+    first = window._store.add_record("x", b"1", "cpu", 0)
+    second = window._store.add_record("y", b"2", "cpu", 0)
+    window._reload_history()
+    window.history_list.setCurrentRow(0)
+
+    def nested_event_loop(pos):
+        window._reload_history(select_id=first.id)
+        assert window._get_selected_history_records()[0].id == first.id
+        return "删除此条记录"
+
+    menu = MagicMock()
+    menu.addAction.side_effect = lambda label: label
+    menu.exec.side_effect = nested_event_loop
+    monkeypatch.setattr("formula_ocr.ui_main.QMenu", lambda parent: menu)
+    window._show_history_menu(QPoint(2, 2))
+    assert [r.id for r in window._store.list_records()] == [first.id]
+    assert window._current_record_id != second.id
+
+
+def test_cancel_after_download_before_queued_success(qt_app, monkeypatch):
+    import formula_ocr.ui_main as ui
+
+    launch = MagicMock()
+    monkeypatch.setattr(ui, "launch_installer_after_exit", launch)
+    monkeypatch.setattr(ui, "can_auto_install", lambda: True)
+    info = parse_manifest(_manifest())
+    dlg = ui.UpdateDialog(info)
+    dlg.show()
+    monkeypatch.setattr(ui, "download_update_asset", lambda *a, **kw: Path("verified.exe"))
+    dlg._on_primary_clicked()
+    worker = dlg._dl_worker
+    assert worker.wait(3000)
+    # 成功已入队，GUI 尚未消费。
+    dlg._on_primary_clicked()
+    assert dlg._cancelled and worker._cancel_event.is_set()
+    qt_app.processEvents()
+    launch.assert_not_called()
+    assert dlg.action_btn.isEnabled()
+    dlg.reject()
+    dlg.deleteLater()
+
+    def cancel_during_return(*args, **kwargs):
+        kwargs["cancel_event"].set()
+        return Path("verified.exe")
+
+    monkeypatch.setattr(ui, "download_update_asset", cancel_during_return)
+    worker = ui._UpdateDownloadWorker(info)
+    success = MagicMock()
+    worker.finished_ok.connect(success)
+    worker.run()
+    success.assert_not_called()
+
+
+def test_provider_switch_discards_late_success_and_failure(qt_app, monkeypatch):
+    import formula_ocr.ui_main as ui
+
+    monkeypatch.setattr(ui, "fetch_available_models", lambda *a: ["other-model"])
+    monkeypatch.setattr(ui, "test_online_connection", lambda *a, **kw: "other-result")
+    dlg = ui.SettingsDialog(AppConfig(online_api_key="test"))
+    dlg._fetch_models()
+    dlg._test_connection()
+    fetch, test = dlg._fetch_worker, dlg._test_worker
+    assert fetch.wait(3000) and test.wait(3000)
+    dlg.preset_combo.setCurrentIndex(dlg.preset_combo.findData("gemini"))
+    expected = dlg.online_model_combo.currentText()
+    qt_app.processEvents()
+    fetch.failed.emit("late")
+    test.failed.emit("late")
+    assert dlg.online_model_combo.currentText() == expected and not dlg.model_fetch_hint.text()
+    assert dlg.test_conn_btn.isEnabled() and dlg.fetch_models_btn.isEnabled()
+    dlg.preset_combo.setCurrentIndex(dlg.preset_combo.findData("deepseek"))
+    fetch.finished_ok.emit(["stale-again"])
+    assert dlg.online_model_combo.currentText() != "stale-again"
+    dlg._fetch_models()
+    assert dlg._fetch_worker.wait(3000)
+    qt_app.processEvents()
+    assert dlg.online_model_combo.currentText() == "other-model"
+    dlg.reject()
+    dlg.deleteLater()
+
+
+def test_shutdown_waits_for_dialog_worker_and_stops_capture(window, qt_app, monkeypatch):
+    import threading
+    import formula_ocr.ui_main as ui
+
+    started = threading.Event()
+    events = []
+
+    def downloading(*a, **kw):
+        started.set()
+        if kw["cancel_event"].wait(3):
+            events.append("cancel")
+        events.append("finished")
+        return Path("ignored.exe")
+
+    monkeypatch.setattr(ui, "download_update_asset", downloading)
+    dlg = ui.UpdateDialog(parse_manifest(_manifest()), parent=window)
+    dlg._on_primary_clicked()
+    worker = dlg._dl_worker
+    assert started.wait(2)
+    assert worker in ui._ACTIVE_WORKERS
+    window.show()
+    window.start_screenshot()
+    assert window._capture_pending
+    window.set_before_quit_hook(lambda: events.append("ipc"))
+    window._app = MagicMock()
+    window._app.quit.side_effect = lambda: events.append("quit")
+    window.quit_application()
+    window.quit_application()
+    assert events == ["cancel", "finished", "ipc", "quit"]
+    assert not worker.isRunning() and not ui._ACTIVE_WORKERS
+    assert not window._capture_timer.isActive() and not window._capture_pending
+
+
+def test_model_reload_coalesces_config_changes(window, qt_app, monkeypatch):
+    import threading
+
+    started, resume = threading.Event(), threading.Event()
+    builds = []
+
+    def build(*a, **kw):
+        builds.append(window._engine._model_dir)
+        if len(builds) == 1:
+            started.set()
+            assert resume.wait(3)
+        return MagicMock()
+
+    monkeypatch.setattr(window._engine, "_build_backend_model", build)
+    window._preload_model()
+    old = window._load_worker
+    assert started.wait(2)
+    for path in ("before", "latest"):
+        assert window._engine.configure(model_dir=path)
+        window._preload_model(reload=True)
+    window._on_model_loaded("cpu", "")
+    assert window._reload_pending and "已就绪" not in window.hw_badge.text()
+    resume.set()
+    assert old.wait(3000)
+    qt_app.processEvents()
+    new = window._load_worker
+    if new is not None:
+        assert new is not old and new.wait(3000)
+    qt_app.processEvents()
+    assert builds == ["", "latest"] and window._engine.is_loaded
+    assert "已就绪" in window.hw_badge.text() and not window._reload_pending
+
+
+def test_settings_validation_hotkey_and_dialog_cleanup(window, monkeypatch):
+    from dataclasses import replace
+    import formula_ocr.ui_main as ui
+
+    saved = []
+    monkeypatch.setattr(ui.AppConfig, "save", lambda cfg: saved.append(cfg.hotkey))
+    warn = MagicMock()
+    monkeypatch.setattr(ui.QMessageBox, "warning", warn)
+    register = MagicMock(side_effect=[(False, "occupied"), (True, "ok")])
+    monkeypatch.setattr(window._hotkey_mgr, "register", register)
+    old = window._config.hotkey
+    new = replace(window._config, hotkey="Ctrl+Shift+F2")
+    dlg = MagicMock()
+    dlg.exec.return_value = ui.QDialog.DialogCode.Accepted
+    dlg.build_config.side_effect = [replace(new, online_base_url="http://external.test"), replace(new), new]
+    RealSettingsDialog = ui.SettingsDialog
+    monkeypatch.setattr(ui, "SettingsDialog", lambda *a, **kw: dlg)
+    window.open_settings()
+    register.assert_not_called()
+    assert not saved
+    window.open_settings()
+    assert saved == [old] and window._config.hotkey == old and warn.call_count == 2
+    assert old in window.capture_btn.text() and old in window._tray.toolTip()
+    window.open_settings()
+    assert saved == [old, new.hotkey]
+    assert new.hotkey in window.capture_btn.text() and new.hotkey in window._tray.toolTip()
+    assert new.hotkey in window._tray.contextMenu().actions()[0].text()
+    dlg.exec.side_effect = RuntimeError("dialog")
+    with pytest.raises(RuntimeError, match="dialog"):
+        window.open_settings()
+    assert dlg.deleteLater.call_count == 4
+
+    update = MagicMock()
+    update.exec.side_effect = RuntimeError("update")
+    with monkeypatch.context() as patch:
+        patch.setattr(ui, "UpdateDialog", lambda *a, **kw: update)
+        with pytest.raises(RuntimeError, match="update"):
+            window._show_update_dialog(parse_manifest(_manifest()))
+    assert not window._update_dialog_open
+    update.deleteLater.assert_called_once()
+
+    # 离线用户选 custom 预设且未填写 URL 与 Key 时，仍可正常保存其他设置；
+    # 填写了 Key 却留空 URL，或填写非 HTTPS 外网 URL 时，则必须拦截。
+    real_dlg = RealSettingsDialog(window._config, window)
+    real_dlg.preset_combo.setCurrentIndex(real_dlg.preset_combo.findData("custom"))
+    assert real_dlg.online_url_edit.text() == "" and real_dlg.online_key_edit.text() == ""
+    real_dlg._validate_and_accept()
+    assert real_dlg.result() == ui.QDialog.DialogCode.Accepted
+    custom_cfg = real_dlg.build_config()
+    assert custom_cfg.online_provider == "custom" and custom_cfg.online_base_url == ""
+
+    real_dlg.setResult(0)
+    real_dlg.online_key_edit.setText("sk-only-key")
+    real_dlg._validate_and_accept()
+    assert real_dlg.result() == 0
+
+    real_dlg.online_key_edit.clear()
+    real_dlg.online_url_edit.setText("http://external.test/v1")
+    real_dlg._validate_and_accept()
+    assert real_dlg.result() == 0
+    real_dlg.deleteLater()
+
+    dlg.exec.side_effect = None
+    dlg.build_config.side_effect = [custom_cfg]
+    window.open_settings()
+    assert window._config.online_provider == "custom" and window._config.online_base_url == ""
+
+
+def test_dynamic_labels_are_plain_text(window):
+    from PySide6.QtCore import Qt
+    from formula_ocr.ui_main import SettingsDialog, UpdateDialog
+
+    settings = SettingsDialog(window._config, window)
+    update = UpdateDialog(parse_manifest(_manifest()), parent=window)
+    for label in (window.alert_label, window.hw_badge, window.meta_label, window.history_count_label,
+                  window.preview_widget._message_label, settings.model_fetch_hint, update.status_label):
+        assert label.textFormat() == Qt.TextFormat.PlainText
+    settings.deleteLater()
+    update.deleteLater()
+
+
+def test_release_staging_and_reuse_validation(tmp_path, monkeypatch):
+    import sys
+    import os
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import build_release as build
+
+    source, staged = tmp_path / "dist", tmp_path / "stage"
+    internal = source / "_internal"
+    internal.mkdir(parents=True)
+    (source / "FormulaOCR.exe").write_bytes(b"MZ")
+    if sys.platform == "win32":
+        # 读取真实的 Windows 版本资源，损坏的 PE 不允许退回文件名推断。
+        system_dll = Path(os.environ["SystemRoot"]) / "System32" / "kernel32.dll"
+        assert build.read_exe_file_version(system_dll)[0] >= 6
+        with pytest.raises(OSError):
+            build.read_exe_file_version(source / "FormulaOCR.exe")
+    monkeypatch.setattr(build, "read_exe_file_version", lambda path: (1, 6, 5, 0))
+    with pytest.raises(RuntimeError, match="FileVersion"):
+        build.verify_reused_dist(source, "1.6.6")
+    monkeypatch.setattr(build, "read_exe_file_version", lambda path: (1, 6, 6, 0))
+    for name in ("assets/mathjax/tex-svg-lite.js", "PySide6/Qt6Svg.dll"):
+        with pytest.raises(FileNotFoundError, match="关键资源"):
+            build.verify_reused_dist(source, "1.6.6")
+        path = internal / name
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"resource")
+    build.verify_reused_dist(source, "1.6.6")
+    build.stage_clean_dist(source, staged)
+    assert (staged / "_internal/runtime_revision.txt").read_text() == str(build.RUNTIME_REVISION)
+    assert not (internal / "runtime_revision.txt").exists()
+    (internal / "runtime_revision.txt").write_text("0")
+    with pytest.raises(RuntimeError, match="运行库版本"):
+        build.verify_reused_dist(source, "1.6.6")
+
+
+def test_installer_and_release_workflow_guards():
+    root = Path(__file__).resolve().parents[1]
+    setup = (root / "installer/formula_ocr.iss").read_text(encoding="utf-8")
+    patch = (root / "installer/formula_ocr_patch.iss").read_text(encoding="utf-8")
+    assert "UninstallString" not in setup and "Exec(" not in setup and "[InstallDelete]" not in setup
+    assert "CopyDirectoryRecursive" in setup and "RenameFile(InternalDir, BackupDir)" in setup
+    before, after = setup.split("CurStep = ssPostInstall")
+    for action in ("DelTree(BackupDir", "RegDeleteKeyIncludingSubkeys", "SaveStringToFile"):
+        assert action not in before and action in after
+    rollback = after.split("procedure DeinitializeSetup")[1]
+    assert "not InstallSucceeded" in rollback and "RenameFile(BackupDir, InternalDir)" in rollback
+    assert "LoadStringFromFile" in patch and "Trim(String(Revision)) = '{#MyRuntimeRevision}'" in patch
+    assert "else if ('{#MyRuntimeRevision}' = '6')" in patch
+    for file in (r"assets\mathjax\tex-svg-lite.js", r"PySide6\Qt6Svg.dll"):
+        assert file in patch
+    workflow = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    assert "运行库版本" in workflow and "Setup.exe 覆盖安装" in workflow
+    assert workflow.index("return [version]$version") < workflow.index("Copy-Item -Force release_out/latest.json")
+
+
+def test_workflow_version_guard_compares_numeric_components(tmp_path):
+    import json
+    import subprocess
+    import sys
+    import textwrap
+
+    if sys.platform != "win32":
+        pytest.skip("需要 Windows PowerShell")
+    workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    start = workflow.index("          if (Test-Path -LiteralPath latest.json)")
+    end = workflow.index("          Copy-Item -Force release_out/latest.json", start)
+    guard = textwrap.dedent(workflow[start:end]) + "\nWrite-Output 'can-sync'"
+    (tmp_path / "release_out").mkdir()
+    (tmp_path / "latest.json").write_text(json.dumps({"version": "1.10.2"}))
+    for version, allowed in (("1.9.99", False), ("1.10.1", False), ("1.10.2", True), ("1.10.10", True)):
+        (tmp_path / "release_out/latest.json").write_text(json.dumps({"version": version}))
+        result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", guard],
+                                cwd=tmp_path, capture_output=True, check=True, timeout=10)
+        assert (b"can-sync" in result.stdout) == allowed
+
+
+def test_updater_rechecks_file_after_process_exit(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    import formula_ocr.updater as upd
+
+    if sys.platform != "win32":
+        pytest.skip("需要 Windows PowerShell")
+    package = tmp_path / "package.dat"
+    package.write_bytes(b"verified")
+    digest = compute_sha256(package)
+    monkeypatch.setattr(upd, "can_auto_install", lambda: True)
+    monkeypatch.setattr(upd, "get_default_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(upd, "get_app_root_dir", lambda: tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(upd.subprocess, "Popen", MagicMock())
+        script = upd.launch_installer_after_exit(package, expected_sha256=digest)
+    package.write_bytes(b"changed after verification")
+    # 保留实际等待与哈希分支，仅替换进程查询、弹窗和启动操作。
+    source = script.read_text(encoding="utf-8-sig")
+    begin = source.index("function Show-Alert")
+    end = source.index('    Write-Log "Updater started')
+    source = source[:begin] + """
+function Get-Process { return $null }
+function Show-Alert { Write-Output 'alert' }
+function Start-Process { Write-Output 'launched' }
+try {
+""" + source[end:]
+    script.write_text(source, encoding="utf-8-sig")
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)],
+        cwd=tmp_path, capture_output=True, timeout=10,
+    )
+    assert result.returncode == 3
+    assert b"alert" in result.stdout and b"launched" not in result.stdout

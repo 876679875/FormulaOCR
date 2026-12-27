@@ -30,6 +30,7 @@ class _ScreenOverlay(QWidget):
         self._snapshot = snapshot
         self._origin: QPoint | None = None
         self._current: QPoint | None = None
+        self._closing = False
         self._dragging = False
 
         self.setWindowFlags(
@@ -45,7 +46,23 @@ class _ScreenOverlay(QWidget):
     def _selection_rect(self) -> QRect:
         if self._origin is None or self._current is None:
             return QRect()
-        return QRect(self._origin, self._current).normalized()
+        x0, x1 = sorted((self._origin.x(), self._current.x()))
+        y0, y1 = sorted((self._origin.y(), self._current.y()))
+        return QRect(x0, y0, x1 - x0, y1 - y0)
+
+    def _physical_rect(self, sel: QRect) -> QRect:
+        # 两端分别缩放后取半开区间，保证裁剪与尺寸提示一致。
+        dpr = self._snapshot.devicePixelRatio() or self.devicePixelRatioF() or 1.0
+        x0, y0 = round(sel.x() * dpr), round(sel.y() * dpr)
+        x1 = round((sel.x() + sel.width()) * dpr)
+        y1 = round((sel.y() + sel.height()) * dpr)
+        return QRect(x0, y0, x1 - x0, y1 - y0).intersected(self._snapshot.rect())
+
+    def closeEvent(self, event) -> None:
+        event.accept()
+        if not self._closing:
+            self._closing = True
+            self.cancelled.emit()
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         painter = QPainter(self)
@@ -81,10 +98,8 @@ class _ScreenOverlay(QWidget):
         painter.drawRect(sel)
 
         # 实时像素尺寸标签
-        dpr = self._snapshot.devicePixelRatio() or self.devicePixelRatioF() or 1.0
-        phys_w = max(1, int(round(sel.width() * dpr)))
-        phys_h = max(1, int(round(sel.height() * dpr)))
-        label = f"{phys_w} × {phys_h} px"
+        physical = self._physical_rect(sel)
+        label = f"{physical.width()} × {physical.height()} px"
         font = QFont("Segoe UI", 9)
         painter.setFont(font)
         fm = painter.fontMetrics()
@@ -141,17 +156,7 @@ class _ScreenOverlay(QWidget):
             self.update()
             return
 
-        # 按当前截图自身的物理像素比精确裁剪，避免高 DPI 偏移或发糊
-        dpr = self._snapshot.devicePixelRatio() or self.devicePixelRatioF() or 1.0
-        phys_rect = QRect(
-            int(round(sel.x() * dpr)),
-            int(round(sel.y() * dpr)),
-            int(round(sel.width() * dpr)),
-            int(round(sel.height() * dpr)),
-        )
-        # 边界保护
-        max_rect = QRect(0, 0, self._snapshot.width(), self._snapshot.height())
-        phys_rect = phys_rect.intersected(max_rect)
+        phys_rect = self._physical_rect(sel)
         if phys_rect.width() < 4 or phys_rect.height() < 4:
             self.cancelled.emit()
             return
@@ -218,9 +223,13 @@ class MultiScreenCaptureController(QWidget):
         self._overlays.clear()
 
     def _on_captured(self, pixmap: QPixmap) -> None:
+        if not self._active:
+            return
         self._close_all()
         self.captured.emit(pixmap)
 
     def _on_cancelled(self) -> None:
+        if not self._active:
+            return
         self._close_all()
         self.cancelled.emit()

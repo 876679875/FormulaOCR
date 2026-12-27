@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -210,6 +211,9 @@ def strip_bold_latex(text: str) -> str:
                         and len(inner) > 1
                         and not (inner.startswith("{") and inner.endswith("}"))
                     )
+                    # 后置上下标必须作用于整个基底，单个字母或控制词无需额外分组。
+                    if text[k:].lstrip().startswith(("^", "_")):
+                        needs_group = needs_group or not re.fullmatch(r"[^_^]|\\[a-zA-Z]+", inner)
                     if needs_group:
                         replacement = "{" + inner + "}"
                     else:
@@ -376,8 +380,23 @@ def post_process_latex(text: str, strip_bold: bool = False) -> str:
     )
     if aligned_match:
         inner = aligned_match.group(1).strip()
-        if r"\\" not in inner:
-            text = inner.replace("&", " ").strip()
+        # 仅最外层的换行和 & 属于 aligned，矩阵内部分隔符及 \& 原样保留。
+        depth = 0
+        chars = list(inner)
+        for token in re.finditer(r"\\(begin|end)\s*\{[^{}]+\}|\\\\|\\&|&", inner):
+            if token[1] == "begin":
+                depth += 1
+            elif token[1] == "end":
+                depth -= 1
+                if depth < 0:
+                    break
+            elif depth == 0 and token[0] == r"\\":
+                break
+            elif depth == 0 and token[0] == "&":
+                chars[token.start()] = " "
+        else:
+            if depth == 0:
+                text = "".join(chars).strip()
 
     # 清理多余空格（保留命令与后续字母间必需空格）
     text = re.sub(r"\\([a-zA-Z]+) (?=[a-zA-Z])", r"\\\1 ", text)
@@ -497,6 +516,8 @@ class _OnnxMfrRunner:
             token_ids.append(next_token)
             if next_token == self._eos_token_id:
                 break
+        else:
+            raise RuntimeError("本地识别达到最大长度，未遇到 EOS，公式已被截断。")
 
         return self._tokenizer.decode(token_ids, skip_special_tokens=True)
 
@@ -514,6 +535,10 @@ def is_model_dir_complete(model_dir: Path) -> bool:
         (model_dir / name).is_file() and (model_dir / name).stat().st_size > 0
         for name in REQUIRED_MODEL_FILES
     )
+
+
+class StaleModelLoadError(RuntimeError):
+    """加载期间配置已改变，丢弃旧模型。"""
 
 
 class FormulaOCREngine:
@@ -591,6 +616,8 @@ class FormulaOCREngine:
                 need_reload = True
             if hf_endpoint is not None and str(hf_endpoint).strip() != self._hf_endpoint:
                 self._hf_endpoint = str(hf_endpoint).strip()
+                if self._model is None:
+                    need_reload = True
             if model_dir is not None and str(model_dir).strip() != self._model_dir:
                 self._model_dir = str(model_dir).strip()
                 need_reload = True
@@ -622,9 +649,8 @@ class FormulaOCREngine:
         # 若安装目录模型只读不可写，自动回退到可写的数据目录下下载修复
         try:
             target_dir.mkdir(parents=True, exist_ok=True)
-            probe = target_dir / ".write_probe"
-            probe.write_bytes(b"ok")
-            probe.unlink(missing_ok=True)
+            with tempfile.NamedTemporaryFile(dir=target_dir, prefix=".write_probe_", delete=True) as probe:
+                probe.write(b"ok")
         except OSError:
             target_dir = get_default_data_dir() / "models" / DEFAULT_LOCAL_MODEL_SUBDIR
             target_dir.mkdir(parents=True, exist_ok=True)
@@ -718,10 +744,11 @@ class FormulaOCREngine:
                     raise
 
             with self._state_lock:
-                if self._config_gen == gen:
-                    self._model = built_model
-                    self._active_device = active_device
-                    self._fallback_reason = fallback_reason
+                if self._config_gen != gen:
+                    raise StaleModelLoadError("模型加载期间配置已变化，旧加载结果已丢弃")
+                self._model = built_model
+                self._active_device = active_device
+                self._fallback_reason = fallback_reason
                 return self._active_device
 
     @staticmethod
@@ -768,6 +795,8 @@ class FormulaOCREngine:
 
         raw_text = self._extract_latex_text(raw_out).strip()
         cleaned = post_process_latex(raw_text, strip_bold=strip_bold)
+        if not cleaned:
+            raise RuntimeError("本地识别清洗后公式为空")
         return RecognizeResult(
             latex=cleaned,
             raw_latex=raw_text,

@@ -526,6 +526,7 @@ class LatexPreviewWidget(QWidget):
         msg_layout.addStretch(1)
 
         self._message_label = QLabel("识别结果将在此实时渲染预览", self._message_page)
+        self._message_label.setTextFormat(Qt.TextFormat.PlainText)
         self._message_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._message_label.setWordWrap(True)
         self._message_label.setStyleSheet(

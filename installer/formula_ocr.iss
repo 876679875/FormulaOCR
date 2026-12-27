@@ -3,7 +3,10 @@
 ; 同时兼容自动迁移并清理 v1.2~v1.4 的旧用户级目录安装，绝不丢失用户配置与历史。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.6.6"
+  #define MyAppVersion "1.7.0"
+#endif
+#ifndef MyRuntimeRevision
+  #define MyRuntimeRevision "7"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "..\dist\FormulaOCR"
@@ -30,7 +33,7 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}/issues
 AppUpdatesURL={#MyAppURL}/releases
-DefaultDirName={code:GetDefaultDir}
+DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
@@ -53,10 +56,6 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"
 
-[InstallDelete]
-; 升级时清理旧版 _internal 残留，严格保留用户数据与外置模型目录
-Type: filesandordirs; Name: "{app}\_internal"
-
 [Files]
 ; 程序本体与运行库（严格不包含用户 data/ 目录）
 Source: "{#SourceDistDir}\*"; DestDir: "{app}"; Excludes: "data\*,data"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -71,22 +70,11 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
-function GetDefaultDir(Param: String): String;
+const
+  LegacyKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppId}_is1';
 var
-  UninstallKey, OldLocation: String;
-begin
-  Result := ExpandConstant('{autopf}\{#MyAppName}');
-  UninstallKey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppId}_is1';
-  if not RegKeyExists(HKEY_LOCAL_MACHINE, UninstallKey) then
-  begin
-    if RegQueryStringValue(HKEY_CURRENT_USER, UninstallKey, 'InstallLocation', OldLocation) then
-    begin
-      OldLocation := RemoveBackslashUnlessRoot(Trim(OldLocation));
-      if OldLocation <> '' then
-        Result := OldLocation;
-    end;
-  end;
-end;
+  InternalDir, BackupDir: String;
+  RuntimeBackedUp, InstallSucceeded: Boolean;
 
 procedure CopyDirectoryRecursive(const SrcDir, DstDir: String);
 var
@@ -100,7 +88,8 @@ begin
   begin
     try
       repeat
-        if (FindRec.Name <> '.') and (FindRec.Name <> '..') then
+        if (FindRec.Name <> '.') and (FindRec.Name <> '..') and
+          ((FindRec.Attributes and $400) = 0) then  // 跳过重解析点
         begin
           SrcPath := AddBackslash(SrcDir) + FindRec.Name;
           DstPath := AddBackslash(DstDir) + FindRec.Name;
@@ -112,7 +101,7 @@ begin
           end
           else if not FileExists(DstPath) then
           begin
-            FileCopy(SrcPath, DstPath, False);
+            FileCopy(SrcPath, DstPath, True);
           end;
         end;
       until not FindNext(FindRec);
@@ -122,40 +111,19 @@ begin
   end;
 end;
 
-procedure MigrateAndRemoveLegacyPerUserInstall();
+procedure MigrateLegacyData;
 var
-  UninstallKey, Uninstaller, OldLocation, OldDataDir, NewDataDir: String;
-  ResultCode: Integer;
+  OldLocation, OldDataDir, NewDataDir: String;
 begin
-  UninstallKey := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppId}_is1';
-  if not RegKeyExists(HKEY_CURRENT_USER, UninstallKey) then
-    Exit;
-
-  OldLocation := '';
-  if RegQueryStringValue(HKEY_CURRENT_USER, UninstallKey, 'InstallLocation', OldLocation) then
+  if RegQueryStringValue(HKEY_CURRENT_USER, LegacyKey, 'InstallLocation', OldLocation) then
   begin
-    OldLocation := RemoveBackslashUnlessRoot(Trim(OldLocation));
+    OldLocation := Trim(OldLocation);
     if OldLocation <> '' then
     begin
       OldDataDir := AddBackslash(OldLocation) + 'data';
       NewDataDir := ExpandConstant('{localappdata}\FormulaOCR');
       if DirExists(OldDataDir) then
         CopyDirectoryRecursive(OldDataDir, NewDataDir);
-
-      if CompareText(OldLocation, RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) <> 0 then
-      begin
-        if RegQueryStringValue(HKEY_CURRENT_USER, UninstallKey, 'UninstallString', Uninstaller) then
-        begin
-          Uninstaller := RemoveQuotes(Trim(Uninstaller));
-          if FileExists(Uninstaller) then
-            Exec(Uninstaller, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-        end;
-      end
-      else
-      begin
-        // 覆盖同一目录时清理旧 HKCU 卸载项，避免“已安装的应用”出现重复条目
-        RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, UninstallKey);
-      end;
     end;
   end;
 end;
@@ -163,5 +131,38 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then
-    MigrateAndRemoveLegacyPerUserInstall();
+  begin
+    InternalDir := ExpandConstant('{app}\_internal');
+    BackupDir := ExpandConstant('{app}\_internal.bak');
+    if DirExists(BackupDir) or FileExists(BackupDir) then
+      RaiseException('Previous runtime backup exists. Please recover it first: ' + BackupDir);
+    MigrateLegacyData;
+    if DirExists(InternalDir) then
+    begin
+      if not RenameFile(InternalDir, BackupDir) then
+        RaiseException('Cannot back up the existing runtime. Please close FormulaOCR and retry.');
+      RuntimeBackedUp := True;
+    end;
+  end
+  else if CurStep = ssPostInstall then
+  begin
+    if not SaveStringToFile(InternalDir + '\runtime_revision.txt', '{#MyRuntimeRevision}', False) then
+      RaiseException('Cannot write runtime_revision.txt.');
+    InstallSucceeded := True;
+    if RuntimeBackedUp then
+      if not DelTree(BackupDir, True, True, True) then
+        Log('Could not remove the old runtime backup: ' + BackupDir);
+    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, LegacyKey);
+  end;
+end;
+
+procedure DeinitializeSetup;
+begin
+  if RuntimeBackedUp and (not InstallSucceeded) then
+  begin
+    if DirExists(InternalDir) then
+      DelTree(InternalDir, True, True, True);
+    if not RenameFile(BackupDir, InternalDir) then
+      MsgBox('Cannot restore the previous runtime. Backup retained at ' + BackupDir, mbError, MB_OK);
+  end;
 end;

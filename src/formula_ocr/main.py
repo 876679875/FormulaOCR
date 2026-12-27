@@ -15,7 +15,7 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication
 
 from .storage import get_default_data_dir
-from .ui_main import MainWindow
+from .ui_main import MainWindow, cancel_and_wait_for_workers
 
 _SERVER_NAME = "FormulaOCR_SingleInstance_v1"
 _WIN_MUTEX_NAME = "Local\\FormulaOCR_SingleInstance_Mutex_v1"
@@ -169,6 +169,8 @@ def main() -> int:
         try:
             return app.exec()
         finally:
+            # 系统退出等路径可能绕过主窗口的 quit_application。
+            cancel_and_wait_for_workers()
             _release_ipc()
     except Exception:
         _log_and_alert_crash(traceback.format_exc())

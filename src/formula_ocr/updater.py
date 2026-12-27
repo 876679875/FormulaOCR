@@ -12,7 +12,6 @@ import threading
 import time
 import uuid
 from collections import deque
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -47,6 +46,8 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)$", re.IGNORECASE)
 _PARALLEL_MIN_BYTES = 4 * 1024 * 1024
 _PARALLEL_WORKERS = 4
+_OFFICIAL_GRACE_SEC = 1.2
+_UNKNOWN_SIZE_LIMIT = 512 * 1024 * 1024
 _DYNAMIC_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MB 动态小分片，消除大块长尾拖慢
 _PROBE_SAMPLE_BYTES = 256 * 1024  # 256 KB 真实吞吐测速样本
 _OFFICIAL_CDN_PREF_FACTOR = 1.8  # GitHub 官方 CDN 无中段限流，给予稳定性加权
@@ -230,18 +231,14 @@ def _parse_asset_dict(
     data: dict | None,
     kind: AssetKind,
     *,
+    version: str,
     repo: str = GITHUB_REPO,
 ) -> UpdateAsset | None:
     if not isinstance(data, dict):
         return None
-    url = str(data.get("url") or "").strip()
-    name = str(data.get("name") or "").strip()
-    if not url or not name:
-        return None
-    if not is_trusted_asset_url(url, repo=repo):
-        return None
-    # 拒绝包含目录分隔符、盘符或父目录引用的异常远端文件名
-    if "/" in name or "\\" in name or ":" in name or ".." in name:
+    name = safe_local_installer_name(version, kind)
+    url = f"https://github.com/{repo}/releases/download/v{version}/{name}"
+    if data.get("name") != name or data.get("url") != url or data.get("kind", kind) != kind:
         return None
     sha256 = str(data.get("sha256") or "").strip().lower()
     if not is_valid_sha256(sha256):
@@ -283,11 +280,11 @@ def parse_manifest(
     """解析仓库 latest.json 清单数据（严格校验版本、URL 白名单与必填 SHA-256）。"""
     if not isinstance(payload, dict):
         return None
-    version = normalize_version(str(payload.get("version") or ""))
-    if not is_valid_version(version):
+    version = payload.get("version")
+    if not isinstance(version, str) or not _STRICT_VERSION_RE.fullmatch(version):
         return None
-    tag = str(payload.get("tag") or f"v{version}").strip()
-    if normalize_version(tag) != version:
+    tag = payload.get("tag")
+    if tag != f"v{version}":
         return None
     notes = str(payload.get("notes") or "").strip()
     default_release_url = f"https://github.com/{repo}/releases/tag/{tag}"
@@ -303,8 +300,10 @@ def parse_manifest(
     except (TypeError, ValueError):
         runtime_rev = 0
 
-    installer_asset = _parse_asset_dict(payload.get("installer"), "installer", repo=repo)
-    patch_asset = _parse_asset_dict(payload.get("patch"), "patch", repo=repo)
+    installer_asset = _parse_asset_dict(payload.get("installer"), "installer", version=version, repo=repo)
+    patch_asset = _parse_asset_dict(payload.get("patch"), "patch", version=version, repo=repo)
+    if ("installer" in payload and installer_asset is None) or ("patch" in payload and patch_asset is None):
+        return None
     selected = select_best_asset(
         installer_asset,
         patch_asset,
@@ -356,7 +355,7 @@ def parse_github_release(
         return None
     tag = str(payload.get("tag_name") or "").strip()
     version = normalize_version(tag)
-    if not is_valid_version(version):
+    if not is_valid_version(version) or tag != f"v{version}":
         return None
     notes = str(payload.get("body") or "").strip()
     default_release_url = f"https://github.com/{repo}/releases/tag/{tag}"
@@ -368,8 +367,8 @@ def parse_github_release(
     )
 
     # 必须显式读取 runtime_revision，缺失时记为 0（未知），确保回退到完整安装包而非盲选增量包
-    rev_match = re.search(r"runtime_revision\s*[:=]\s*(\d+)", notes)
-    runtime_rev = int(rev_match.group(1)) if rev_match else 0
+    revisions = set(re.findall(r"<!--[ \t]+runtime_revision:[ \t]*([0-9]+)[ \t]+-->", notes))
+    runtime_rev = int(revisions.pop()) if len(revisions) == 1 else 0
 
     hashes = sha256_map or {}
     installer_asset: UpdateAsset | None = None
@@ -378,30 +377,19 @@ def parse_github_release(
     for item in payload.get("assets") or []:
         if not isinstance(item, dict):
             continue
-        name = str(item.get("name") or "").strip()
-        url = str(item.get("browser_download_url") or "").strip()
-        try:
-            size = int(item.get("size") or 0)
-        except (TypeError, ValueError):
-            size = 0
-        if not name or not url or not name.lower().endswith(".exe"):
+        name = item.get("name")
+        if not isinstance(name, str):
             continue
-        if "/" in name or "\\" in name or ":" in name or ".." in name:
-            continue
-        if not is_trusted_asset_url(url, repo=repo):
-            continue
-        digest = hashes.get(name, "").strip().lower()
-        if not is_valid_sha256(digest):
-            continue
-        lower = name.lower()
-        if "update" in lower or "patch" in lower:
-            patch_asset = UpdateAsset(
-                name=name, url=url, sha256=digest, size=size, kind="patch"
-            )
-        elif "setup" in lower or installer_asset is None:
-            installer_asset = UpdateAsset(
-                name=name, url=url, sha256=digest, size=size, kind="installer"
-            )
+        data = {
+            "name": name,
+            "url": item.get("browser_download_url"),
+            "size": item.get("size"),
+            "sha256": hashes.get(name),
+        }
+        if name == safe_local_installer_name(version, "patch"):
+            patch_asset = _parse_asset_dict(data, "patch", version=version, repo=repo)
+        elif name == safe_local_installer_name(version, "installer"):
+            installer_asset = _parse_asset_dict(data, "installer", version=version, repo=repo)
 
     selected = select_best_asset(
         installer_asset,
@@ -450,6 +438,7 @@ def check_for_updates(
     repo: str = GITHUB_REPO,
     github_mirror: str = "",
     timeout: float = 8.0,
+    cancel_event: threading.Event | None = None,
 ) -> UpdateCheckResult:
     """并发竞速检查最新版本：同时请求官方实时源与 jsDelivr CDN，彻底避免单节点多 IP 超时卡死几十秒。"""
     del github_mirror  # 元数据与 SHA-256 严格禁走第三方代理，仅下载大文件时使用镜像
@@ -463,7 +452,6 @@ def check_for_updates(
     cdn_url = f"https://cdn.jsdelivr.net/gh/{repo}@main/latest.json"
     api_url = f"https://api.github.com/repos/{repo}/releases/latest"
 
-    state_lock = threading.Lock()
     cdn_same_or_older_ready = threading.Event()
 
     def _query_manifest(src_name: str, url: str) -> tuple[str, UpdateInfo | None, str]:
@@ -500,7 +488,7 @@ def check_for_updates(
                     and item.get("browser_download_url")
                 ):
                     sum_url = str(item["browser_download_url"]).strip()
-                    if is_trusted_asset_url(sum_url, repo=repo):
+                    if sum_url == f"https://github.com/{repo}/releases/download/v{tag_ver}/SHA256SUMS.txt":
                         r = requests.get(
                             sum_url,
                             headers={"User-Agent": _USER_AGENT},
@@ -524,57 +512,55 @@ def check_for_updates(
         except Exception as exc:
             return ("github-api", None, f"{api_url}: {exc}")
 
-    pool = ThreadPoolExecutor(max_workers=3)
-    pending: set = set()
+    responses: queue.Queue[tuple[str, UpdateInfo | None, str]] = queue.Queue()
+
+    def _submit(query, *args) -> None:
+        threading.Thread(target=lambda: responses.put(query(*args)), daemon=True).start()
+
+    _submit(_query_manifest, "jsdelivr", cdn_url)
+    _submit(_query_manifest, "github-raw", raw_url)
+    pending = 2
     api_submitted = False
-    try:
-        pending.add(pool.submit(_query_manifest, "jsdelivr", cdn_url))
-        pending.add(pool.submit(_query_manifest, "github-raw", raw_url))
-
-        authoritative_done = False
-        while pending:
-            remaining_sec = wall_deadline - time.monotonic()
-            if remaining_sec <= 0:
-                break
-            done, pending = wait(
-                pending,
-                timeout=min(0.15, remaining_sec),
-                return_when=FIRST_COMPLETED,
-            )
-            for fut in done:
-                src_name, info, err = fut.result()
-                if err:
-                    errors.append(err)
-                if src_name == "github-api-confirmed":
-                    authoritative_done = True
-                    continue
-                if info is not None:
-                    with state_lock:
-                        candidates_found.append(info)
-                    if is_newer_version(info.version, current_version):
-                        authoritative_done = True
-                    elif src_name in ("github-raw", "github-api"):
-                        authoritative_done = True
-                    elif src_name == "jsdelivr":
-                        cdn_same_or_older_ready.set()
-                        if not api_submitted:
-                            pending.add(pool.submit(_query_github_api))
-                            api_submitted = True
-                elif not pending and not candidates_found and not api_submitted:
-                    pending.add(pool.submit(_query_github_api))
-                    api_submitted = True
-
-            if authoritative_done:
-                break
-    finally:
-        # 后台慢连接线程（如多 IP 超时的 github-raw）绝不阻塞检查更新返回
-        pool.shutdown(wait=False, cancel_futures=True)
+    official_confirmed = False
+    while pending:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("已取消检查更新")
+        remaining = wall_deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        wait_step = min(0.2, remaining) if cancel_event is not None else remaining
+        try:
+            source, info, err = responses.get(timeout=wait_step)
+        except queue.Empty:
+            if cancel_event is not None and remaining > wait_step:
+                continue
+            break
+        pending -= 1
+        if err:
+            errors.append(err)
+        if info is not None:
+            candidates_found.append(info)
+        if source == "github-api-confirmed" or (source != "jsdelivr" and info is not None):
+            official_confirmed = True
+            break
+        if source == "jsdelivr" and info is not None:
+            if is_newer_version(info.version, current_version):
+                wall_deadline = min(wall_deadline, time.monotonic() + _OFFICIAL_GRACE_SEC)
+            else:
+                cdn_same_or_older_ready.set()
+        if not api_submitted and (source == "jsdelivr" or not pending):
+            _submit(_query_github_api)
+            pending += 1
+            api_submitted = True
 
     if not candidates_found:
         summary = errors[-1] if errors else "未找到带有效 SHA-256 校验信息的发布版本"
         raise RuntimeError(f"检查更新失败：{summary}")
 
-    latest_info = max(candidates_found, key=lambda x: parse_version(x.version))
+    # 官方清单优先，避免 CDN 的缓存或摘要覆盖官方结果。
+    latest_info = max(candidates_found, key=lambda x: (x.source != "jsdelivr", parse_version(x.version)))
+    if not official_confirmed and not is_newer_version(latest_info.version, current_version):
+        raise RuntimeError("检查更新失败：无法确认官方最新版本，请稍后重试")
 
     return UpdateCheckResult(
         has_update=is_newer_version(latest_info.version, current_version),
@@ -599,6 +585,10 @@ def _safe_unlink(path: Path) -> None:
         pass
 
 
+class _RangeUnsupported(RuntimeError):
+    """节点拒绝或忽略 Range，可用原 URL 重试普通 GET。"""
+
+
 def _probe_range_support(
     url: str,
     *,
@@ -618,6 +608,8 @@ def _probe_range_support(
         final_url = str(getattr(resp, "url", "") or url)
         if final_url and not final_url.startswith("https://"):
             raise RuntimeError("下载重定向至非 HTTPS 地址，已拒绝")
+        if resp.status_code in (400, 403, 405, 416, 501):
+            raise _RangeUnsupported(f"Range 探测返回 HTTP {resp.status_code}")
         if resp.status_code not in (200, 206):
             raise RuntimeError(f"HTTP {resp.status_code}")
 
@@ -649,9 +641,9 @@ def _probe_range_support(
         if resp.status_code == 206:
             cr = (resp.headers.get("Content-Range") or "").strip()
             m = _CONTENT_RANGE_RE.match(cr)
-            if m:
-                total = int(m.group(3))
-                return True, final_url, total, throughput_bps
+            if not m or tuple(map(int, m.groups()[:2])) != (0, min(sample_end, int(m[3]) - 1)):
+                raise _RangeUnsupported("Range 探测 Content-Range 不匹配")
+            return True, final_url, int(m[3]), throughput_bps
         try:
             total = int(resp.headers.get("Content-Length") or 0)
         except ValueError:
@@ -769,7 +761,10 @@ def _download_parallel_chunks(
                                 if final_u and not final_u.startswith("https://"):
                                     raise RuntimeError("分片重定向至非 HTTPS 地址")
                                 if resp.status_code != 206:
-                                    raise RuntimeError(f"分片请求返回 HTTP {resp.status_code}")
+                                    raise _RangeUnsupported(f"分片请求返回 HTTP {resp.status_code}")
+                                match = _CONTENT_RANGE_RE.fullmatch(resp.headers.get("Content-Range", "").strip())
+                                if not match or tuple(map(int, match.groups())) != (start, end, total):
+                                    raise _RangeUnsupported("分片 Content-Range 与请求范围不匹配")
 
                                 pos = start
                                 for blk in resp.iter_content(chunk_size=128 * 1024):
@@ -780,6 +775,8 @@ def _download_parallel_chunks(
                                         return
                                     if not blk:
                                         continue
+                                    if pos + len(blk) > end + 1:
+                                        raise _RangeUnsupported("分片长度超出请求范围")
                                     with write_lock:
                                         out_fp.seek(pos)
                                         out_fp.write(blk)
@@ -820,6 +817,9 @@ def _download_parallel_chunks(
                                 )
                             chunk_done = True
                             break
+                        except _RangeUnsupported:
+                            abort_event.set()
+                            raise
                         except Exception as exc:
                             if written > 0:
                                 with state_lock:
@@ -911,6 +911,9 @@ def _download_single_stream(
         except ValueError:
             total = expected_size
 
+        limit = expected_size if expected_size > 0 else _UNKNOWN_SIZE_LIMIT
+        if total > limit:
+            raise RuntimeError("安装包超出下载大小上限")
         hasher = hashlib.sha256()
         downloaded = 0
         first_chunk_checked = False
@@ -925,6 +928,8 @@ def _download_single_stream(
                     first_chunk_checked = True
                     if not chunk.startswith(b"MZ"):
                         raise RuntimeError("下载内容不是有效的 Windows 安装程序")
+                if downloaded + len(chunk) > limit:
+                    raise RuntimeError("安装包超出下载大小上限")
                 fp.write(chunk)
                 hasher.update(chunk)
                 downloaded += len(chunk)
@@ -955,52 +960,42 @@ def _rank_candidates_by_speed(
         return [(u, None, "unprobed") for u in candidates]
 
     results: list[tuple[str, tuple[bool, str, int, float]]] = []
-    timed_out: list[str] = []
     failed: list[str] = []
 
-    def _probe_one(u: str) -> tuple[str, tuple[bool, str, int, float]]:
-        info = _probe_range_support(u, timeout=(3.5, 5.5))
-        return (u, info)
+    responses: queue.Queue[tuple[str, tuple[bool, str, int, float] | None]] = queue.Queue()
 
-    pool = ThreadPoolExecutor(max_workers=min(len(candidates), 6))
-    future_map = {pool.submit(_probe_one, u): u for u in candidates}
-    official_fut = next((f for f, u in future_map.items() if raw_url and u == raw_url), None)
-    pending = set(future_map.keys())
-    try:
-        grace_deadline: float | None = None
-        while pending:
-            if cancel_event is not None and cancel_event.is_set():
-                raise RuntimeError("已取消下载")
-            wait_timeout = 0.25
-            if grace_deadline is not None:
-                left = grace_deadline - time.monotonic()
-                if left <= 0:
-                    break
-                wait_timeout = min(wait_timeout, left)
-            done, pending = wait(pending, timeout=wait_timeout, return_when=FIRST_COMPLETED)
-            for fut in done:
-                u = future_map[fut]
-                try:
-                    results.append(fut.result())
-                    now = time.monotonic()
-                    if grace_deadline is None:
-                        # 若先返回的是镜像且官方直连还在重定向中，多给官方 2.0s 窗口避免被低延迟限速站抢跑
-                        if official_fut is not None and official_fut in pending:
-                            grace_deadline = now + 2.0
-                        else:
-                            grace_deadline = now + 0.6
-                    elif fut is official_fut:
-                        # 官方节点已返回，缩短剩余等待窗口尽快起跑
-                        grace_deadline = min(grace_deadline, now + 0.35)
-                except Exception:
-                    failed.append(u)
-                    if fut is official_fut and results:
-                        grace_deadline = min(grace_deadline or (time.monotonic() + 0.35), time.monotonic() + 0.35)
-        for fut in pending:
-            timed_out.append(future_map[fut])
-    finally:
-        # 后台未完成的慢探测线程不阻塞主下载起跑
-        pool.shutdown(wait=False, cancel_futures=True)
+    def _probe_one(u: str) -> None:
+        try:
+            info = _probe_range_support(u, timeout=(3.5, 5.5))
+        except Exception:
+            info = None
+        responses.put((u, info))
+
+    pending = set(candidates)
+    for u in pending:
+        threading.Thread(target=_probe_one, args=(u,), daemon=True).start()
+    deadline = time.monotonic() + 9.0
+    while pending:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("已取消下载")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        try:
+            u, info = responses.get(timeout=min(0.25, left))
+        except queue.Empty:
+            continue
+        pending.remove(u)
+        now = time.monotonic()
+        if info is None:
+            failed.append(u)
+        else:
+            results.append((u, info))
+            if len(results) == 1:
+                deadline = min(deadline, now + (2.0 if raw_url in pending else 0.6))
+        if u == raw_url and results:
+            deadline = min(deadline, now + 0.35)
+    timed_out = [u for u in candidates if u in pending]
 
     def _rank_key(item: tuple[str, tuple[bool, str, int, float]]) -> tuple[int, float]:
         u, (can_range, _final_url, _total, bps) = item
@@ -1058,7 +1053,7 @@ def download_update_asset(
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError("已取消下载")
         cached_size = final_path.stat().st_size
-        size_ok = asset.size <= 0 or cached_size == asset.size
+        size_ok = cached_size <= _UNKNOWN_SIZE_LIMIT if asset.size <= 0 else cached_size == asset.size
         if size_ok and compute_sha256(final_path) == expected_sha:
             if cancel_event is not None and cancel_event.is_set():
                 raise RuntimeError("已取消下载")
@@ -1098,6 +1093,7 @@ def download_update_asset(
                     (pos_idx, u, res_u, f"{describe_download_source(u, asset.url)} {pos_idx}/{total_candidates}", p_total)
                 )
 
+    independent_only = False
     attempted_candidates: set[str] = set()
     last_error = "未知下载错误"
     for idx, (url, probed_info, _probe_state) in enumerate(ranked_entries, start=1):
@@ -1128,19 +1124,18 @@ def download_update_asset(
                 try:
                     info_tuple = probed_info if probed_info is not None else _probe_range_support(url)
                     can_range, resolved_url, probed_total, _bps = info_tuple
-                    size_matches = asset.size <= 0 or probed_total == asset.size
+                    size_matches = probed_total <= _UNKNOWN_SIZE_LIMIT if asset.size <= 0 else probed_total == asset.size
                     if can_range and probed_total >= _PARALLEL_MIN_BYTES and size_matches:
                         pool_sources: list[tuple[str, str]] = [(resolved_url, source_tag)]
-                        resolved_to_cand: dict[str, str] = {resolved_url: url}
                         for p_idx, p_cand, p_url, p_label, p_tot in probed_range_pool:
                             if (
-                                p_idx > idx
+                                not independent_only
+                                and p_idx > idx
                                 and p_cand not in attempted_candidates
                                 and p_tot == probed_total
                                 and p_url != resolved_url
                             ):
                                 pool_sources.append((p_url, p_label))
-                                resolved_to_cand[p_url] = p_cand
                         # 仅统计真正超时未测完的备选线路，已探测失败的死链绝不计入
                         unprobed_after = any(
                             ranked_entries[k][2] == "unprobed"
@@ -1148,22 +1143,23 @@ def download_update_asset(
                             for k in range(idx, total_candidates)
                         )
                         tried_resolved: set[str] = set()
-                        try:
-                            downloaded, actual_sha = _download_parallel_chunks(
-                                pool_sources,
-                                total=probed_total,
-                                part_path=part_path,
-                                has_unprobed_fallbacks=unprobed_after,
-                                progress_cb=progress_cb,
-                                cancel_event=cancel_event,
-                                tried_urls_out=tried_resolved,
-                            )
-                            used_parallel = True
-                        finally:
-                            for r_u in tried_resolved:
-                                cand_u = resolved_to_cand.get(r_u)
-                                if cand_u:
-                                    attempted_candidates.add(cand_u)
+                        downloaded, actual_sha = _download_parallel_chunks(
+                            pool_sources,
+                            total=probed_total,
+                            part_path=part_path,
+                            has_unprobed_fallbacks=unprobed_after,
+                            progress_cb=progress_cb,
+                            cancel_event=cancel_event,
+                            tried_urls_out=tried_resolved,
+                        )
+                        used_parallel = True
+                        if actual_sha != expected_sha and len(tried_resolved) > 1:
+                            # 混合分片无法归因。当前节点从零单流重试，后续节点各自独立校验。
+                            independent_only = True
+                            used_parallel = False
+                            _safe_unlink(part_path)
+                except _RangeUnsupported:
+                    _safe_unlink(part_path)
                 except RuntimeError as exc:
                     if "已取消下载" in str(exc) or "下载过慢" in str(exc):
                         raise
@@ -1240,8 +1236,12 @@ def build_updater_powershell_script(
     pid: int,
     log_path: Path,
     inno_log_path: Path,
+    expected_sha256: str,
 ) -> str:
     """生成安全升级脚本：确认旧进程真正退出 -> 静默安装并区分退出码 -> 仅成功时重启新版。"""
+    if not is_valid_sha256(expected_sha256):
+        raise ValueError("安装包 SHA-256 摘要无效")
+
     def _ps_quote(p: Path) -> str:
         return "'" + str(p).replace("'", "''") + "'"
 
@@ -1291,6 +1291,12 @@ try {{
     $args = @('/SILENT', '/SP-', '/SUPPRESSMSGBOXES', '/NORESTART', '/RESTARTEXITCODE=3010', '/CLOSEAPPLICATIONS', $logArg, $dirArg)
     Write-Log ("Launching installer: " + $installer + " " + ($args -join ' '))
 
+    $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash
+    if ($actualHash -ne '{expected_sha256.strip().lower()}') {{
+        Write-Log 'ERROR: Installer SHA-256 mismatch.'
+        Show-Alert 'FormulaOCR 更新中止' '安装包 SHA-256 校验不匹配，文件可能已被替换。请重新下载。' 16
+        exit 3
+    }}
     $p = Start-Process -FilePath $installer -ArgumentList $args -Wait -PassThru
     $code = $p.ExitCode
     Write-Log ("Installer exited with code: " + $code)
@@ -1363,6 +1369,7 @@ def launch_installer_after_exit(
         pid=os.getpid(),
         log_path=log_path,
         inno_log_path=inno_log_path,
+        expected_sha256=expected_sha256,
     )
     # 带 UTF-8 BOM，确保 Windows PowerShell 5.1 正确解析中文路径
     script_path.write_text(script_content, encoding="utf-8-sig")

@@ -2,7 +2,10 @@
 ; 与完整包一致使用管理员权限，默认自动定位已安装的 C:\Program Files\FormulaOCR 并覆盖 FormulaOCR.exe。
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.6.6"
+  #define MyAppVersion "1.7.0"
+#endif
+#ifndef MyRuntimeRevision
+  #define MyRuntimeRevision "7"
 #endif
 #ifndef SourceDistDir
   #define SourceDistDir "..\dist\FormulaOCR"
@@ -52,16 +55,26 @@ Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: no
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ExeFile: String;
-  InternalDir: String;
+  InternalDir, RevisionFile: String;
+  Revision: AnsiString;
 begin
   Result := '';
   ExeFile := ExpandConstant('{app}\{#MyAppExeName}');
   InternalDir := ExpandConstant('{app}\_internal');
+  RevisionFile := InternalDir + '\runtime_revision.txt';
+  Result := 'Incompatible or missing FormulaOCR runtime. Please download and run ' +
+    'the full FormulaOCR-v{#MyAppVersion}-Setup.exe installer instead.';
   if (not FileExists(ExeFile)) or (not DirExists(InternalDir)) then
+    Exit;
+
+  if FileExists(RevisionFile) then
   begin
-    Result :=
-      'Target directory does not contain an existing FormulaOCR installation:' + #13#10 +
-      ExpandConstant('{app}') + #13#10#13#10 +
-      'Please download and run the full FormulaOCR-v{#MyAppVersion}-Setup.exe installer instead.';
-  end;
+    if LoadStringFromFile(RevisionFile, Revision) then
+      if Trim(String(Revision)) = '{#MyRuntimeRevision}' then
+        Result := '';
+  end
+  else if ('{#MyRuntimeRevision}' = '6') and (not DirExists(RevisionFile)) and
+    FileExists(InternalDir + '\assets\mathjax\tex-svg-lite.js') and
+    FileExists(InternalDir + '\PySide6\Qt6Svg.dll') then
+    Result := '';  // v1.6.0-v1.6.6 无标记的旧运行库
 end;

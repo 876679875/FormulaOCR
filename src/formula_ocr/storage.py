@@ -267,6 +267,9 @@ class AppConfig:
                 "reasoning_effort": reasoning_effort,
             }
 
+        if not online_api_key:
+            online_api_key = sanitized_profiles.get(online_provider, {}).get("api_key", "")
+
         return cls(
             hotkey=hotkey,
             device_mode=device_mode,  # type: ignore[arg-type]
@@ -307,7 +310,15 @@ class AppConfig:
         root.mkdir(parents=True, exist_ok=True)
         cfg_path = root / "config.json"
         tmp_path = root / f"config.{uuid.uuid4().hex[:8]}.tmp"
-        payload = json.dumps(asdict(self), ensure_ascii=False, indent=2)
+        data = asdict(self)
+        profile = data["online_profiles"].setdefault(self.online_provider, {
+            "base_url": self.online_base_url,
+            "model": self.online_model,
+            "reasoning_effort": self.online_reasoning_effort,
+        })
+        profile["api_key"] = self.online_api_key
+        data["online_api_key"] = ""
+        payload = json.dumps(data, ensure_ascii=False, indent=2)
         try:
             with tmp_path.open("w", encoding="utf-8") as fp:
                 fp.write(payload)
@@ -370,31 +381,28 @@ class HistoryStore:
         raw = (stored_path or "").strip()
         if not raw:
             return None
-        p = Path(raw)
-        if not p.is_absolute():
-            candidate = self.images_dir / p
-            if candidate.exists():
+        path = Path(raw)
+        # 旧绝对路径只取文件名，绝不探测原路径（包括网络共享）。
+        if path.is_absolute():
+            path = Path(path.name)
+        if path.anchor or ".." in path.parts:
+            return None
+        try:
+            root = self.images_dir.resolve()
+            candidate = (root / path).resolve()
+            if candidate.is_relative_to(root) and candidate.is_file():
                 return candidate
-        if p.exists():
-            return p
-        fallback = self.images_dir / p.name
-        if fallback.exists():
-            return fallback
+        except (OSError, RuntimeError, ValueError):
+            pass
         return None
 
     def _safe_delete_image(self, stored_path: str) -> None:
-        raw = (stored_path or "").strip()
-        if not raw:
-            return
-        images_root = self.images_dir.resolve()
-        p = Path(raw)
-        candidate = p if p.is_absolute() else (self.images_dir / p)
-        try:
-            resolved = candidate.resolve()
-            if resolved.is_relative_to(images_root) and resolved.is_file():
-                resolved.unlink(missing_ok=True)
-        except OSError:
-            pass
+        candidate = self.resolve_image_path(stored_path)
+        if candidate is not None:
+            try:
+                candidate.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def add_record(
         self,
@@ -465,8 +473,7 @@ class HistoryStore:
         for row in rows:
             item = dict(row)
             resolved = self.resolve_image_path(str(item.get("image_path") or ""))
-            if resolved is not None:
-                item["image_path"] = str(resolved)
+            item["image_path"] = str(resolved) if resolved is not None else ""
             records.append(HistoryRecord(**item))
         return records
 
